@@ -1,0 +1,7 @@
+{
+  "provider": "mysql",
+  "url": "mysql://DB_USER:DB_PASSWORD@db.example.com:3306/mvnxcron",
+  "token": "",
+  "database": "",
+  "namespace": "mvnxcron"
+}

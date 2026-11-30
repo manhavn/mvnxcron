@@ -1,0 +1,7 @@
+{
+  "provider": "sqlite",
+  "url": "sqlite:///home/CHANGE_ME/.local/state/mvnxcron/remote-dev.sqlite3",
+  "token": "",
+  "database": "",
+  "namespace": "mvnxcron"
+}

@@ -1,0 +1,334 @@
+# mvnxcron
+
+**Local-first cron scheduling with a remote configuration source, private SQLite execution history, and a responsive administrative CMS.**
+
+Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default CMS: `http://127.0.0.1:57321`
+
+> **Release status: source distribution, v0.1.0.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
+
+## Features
+
+- **Systemd integration (Linux):** user or system service; `enable --now`, start, stop, restart, status, remove. System services require an explicitly named non-root service account. `ExecStart` prefers the selected user's mise shim, then a normal PATH executable, then the current binary. Startup arguments are persisted in the unit; **remote DB credentials never appear in its command line**.
+- **Always-available CLI control:** local, authenticated control endpoint lets `mvnxcron status`, `sync`, `backup`, `restore`, `admin token`, and `admin logout` work while the scheduler runs in another process. A per-data-directory exclusive lock prevents concurrent daemons.
+- **Two-database design:** remote **configuration** is authoritative; local SQLite **execution** and run history are authoritative. Local jobs are available immediately on startup; remote revision checks start after 30 seconds and repeat every 300 seconds. Jobs are downloaded only when their remote revision changes (or a forced sync is requested).
+- **Six remote providers:** PostgreSQL, MySQL, SQLite file, libSQL/Turso, MongoDB, Firebase Realtime Database (REST). Adapter data is stored as one versioned configuration snapshot, protected by compare-and-swap or Firebase ETag.
+- **CMS:** offline-capable embedded assets (no CDN), mobile-responsive Overview / Jobs / Activity / Settings; add, edit, delete, enable/disable, run-now, backup/restore, force sync.
+- **Tasks:** shell commands, HTTP API calls, native executable + argument array. Each job has a five-field cron expression, IANA timezone, enabled flag, catch-up policy, attempt timeout, and configurable retries (default **1 retry after the initial attempt**, up to 20 retries).
+- **History:** local SQLite stores run ID, scheduled cycle, trigger, status, number of attempts, timestamps, duration, truncated stdout/stderr or HTTP response, and terminal failures. Config changes do **not** push run history to remote.
+- **Exclusive admin token:** `mvnxcron admin token` creates a new cryptographically random bearer token **in daemon RAM**, revoking the previous one. CMS stores it only in an in-memory JavaScript variable. Logging out or refreshing/reopening the page drops browser access. Restarting the daemon also invalidates the token.
+- **Portable backups:** JSON containing jobs, not DB URLs, authentication material, control keys, or execution history. Restores overwrite the target remote configuration and then update local SQLite. **Protect backups carefully:** job definitions may themselves contain HTTP Authorization headers, API keys, URLs with credentials, or shell script secrets even though the remote database connection and the CLI control secret are excluded.
+
+## 1. Install Rust and build locally
+
+Requires Rust toolchain, a C compiler, pkg-config/platform-specific linkers as needed, and network access to crates.io when building for the first time.
+
+```sh
+# Install Rust via https://rustup.rs, then:
+cd mvnxcron
+cargo build --release
+cargo test --all-targets
+./target/release/mvnxcron --help
+
+# Optional: place the binary on PATH manually
+install -m 755 target/release/mvnxcron "$HOME/.local/bin/mvnxcron"
+```
+
+All help text, error messages, web labels, and source documentation are in English.
+
+## 2. Remote configuration (choose ONE provider)
+
+All remote credentials reside in `<data-dir>/remote.secret.json`, created privately (`0600` on Unix; Windows uses the user's profile directory ACL). **Never pass DB passwords in process arguments**. Copy a template, use a text editor to fill the values, and pass JSON to the CLI over stdin:
+
+```sh
+# Example: local SQLite as the remote configuration database for development.
+# The remote file MUST be different from cache.sqlite3.
+mkdir -p "$HOME/.config"
+umask 077
+cp examples/remote-sqlite.json "$HOME/.config/mvnxcron-remote.json"
+chmod 600 "$HOME/.config/mvnxcron-remote.json"
+# Edit YOUR username, path, and connection details in the JSON file.
+${EDITOR:-vi} "$HOME/.config/mvnxcron-remote.json"
+
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+  remote set --from-stdin < "$HOME/.config/mvnxcron-remote.json"
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" remote show
+# Delete the temporary source after importing. Secure wipe on SSDs is not guaranteed.
+rm -f "$HOME/.config/mvnxcron-remote.json"
+```
+
+Remote templates under [`examples/`](examples/) for all six providers:
+
+| Provider | JSON `provider` | Connection example | Additional fields |
+|---|---|---|---|
+| SQLite remote file | `sqlite` | `sqlite:///absolute/path/remote.sqlite3` | none |
+| PostgreSQL | `postgres` | `postgres://user:password@host:5432/db?sslmode=require` | none |
+| MySQL | `mysql` | `mysql://user:password@host:3306/db` | none |
+| libSQL/Turso | `libsql` | `libsql://db-org.turso.io` | `token` = libSQL auth token |
+| MongoDB | `mongo` | `mongodb+srv://user:password@host/` | `database` = logical DB name |
+| Firebase Realtime Database | `firebase` | `https://project-default-rtdb.region.firebasedatabase.app` | `token` = valid Firebase ID/OAuth bearer token; `namespace` = path |
+
+**Firebase:** tokens issued by Firebase Authentication/OAuth expire; this version does not implement refresh tokens. Use an actively managed token with appropriate Realtime Database rules, and update your private config when the bearer token expires. Do not use a public-write database. **SQL databases**: use TLS and a least-privilege database account with `CREATE TABLE`, `SELECT`, `INSERT`, and `UPDATE` privileges on the `mvnx_state` table.
+
+Remote writes are permitted only from CMS configuration mutation or restore operations. A schema table/collection may be initialized by the database adapter, but ordinary daemon polls do not modify job content or its revision. Every configuration edit changes `revision` and `updated_at_ms` on remote. Polls retrieve only revision metadata and avoid downloading the complete payload if the revision and remote identity match local metadata.
+
+## 3. Start locally, login, and use the CMS
+
+**Full foreground command (copy, change paths/values, run):**
+
+```sh
+mvnxcron \
+  --data-dir "$HOME/.local/state/mvnxcron" \
+  run \
+  --bind 127.0.0.1 \
+  --port 57321 \
+  --remote-check-secs 300 \
+  --initial-sync-delay-secs 30 \
+  --max-parallel 4
+```
+
+In a **second terminal**:
+
+```sh
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" status
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" admin token
+# Open http://127.0.0.1:57321 in your browser and paste the token.
+# A second 'admin token' immediately invalidates the first.
+```
+
+The browser **does not** persist the token to cookies, localStorage, sessionStorage, or URLs. This means refreshing the CMS page requires obtaining and pasting the token again. If you log out inside CMS, the daemon revokes the active token. If you lose the token, generate a fresh one from CLI.
+
+### Copyable control commands (while the daemon remains running)
+
+```sh
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" status
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" admin token
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" admin logout
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" sync
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" backup --out "$HOME/mvnxcron-jobs.json"
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" restore --file "$HOME/mvnxcron-jobs.json"
+mvnxcron --help
+mvnxcron run --help
+mvnxcron service install --help
+```
+
+**Remote administration from another computer:** leave `--bind 127.0.0.1` and use an SSH tunnel (recommended):
+
+```sh
+ssh -N -L 57321:127.0.0.1:57321 user@YOUR_SERVER
+# Open http://127.0.0.1:57321 on your laptop.
+# Run 'mvnxcron admin token' in an SSH terminal on the remote server.
+```
+
+Avoid exposing a plaintext admin interface directly to the internet. If you bind to `0.0.0.0`, place the CMS behind TLS, authentication and firewall rules.
+
+## 4. Install Linux user systemd service (recommended for mise-installed users)
+
+```sh
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service install \
+  --bind 127.0.0.1 \
+  --port 57321 \
+  --remote-check-secs 300 \
+  --initial-sync-delay-secs 30 \
+  --max-parallel 4
+
+systemctl --user enable --now mvnxcron.service
+systemctl --user status mvnxcron.service
+journalctl --user -u mvnxcron.service -f
+
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service restart
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service stop
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service start
+```
+
+User systemd units are enabled for the user session. To start them at **OS boot even without logging in**, an administrator must enable lingering:
+
+```sh
+sudo loginctl enable-linger "$USER"
+```
+
+A generated unit is at `~/.config/systemd/user/mvnxcron.service`. The `ExecStart` line includes all supplied runtime flags, **never** DB connection data. A mise shim at `~/.local/share/mise/shims/mvnxcron` wins over a normal PATH binary if it exists.
+
+### System-wide boot service with a non-root account
+
+First, configure the remote and private data directory as the intended account. Then use an explicit binary path (such as the account's mise shim) with `sudo`:
+
+```sh
+# Replace 'ubuntu' with your dedicated unprivileged service account.
+# Run remote set as ubuntu BEFORE installing this unit.
+sudo /home/ubuntu/.local/share/mise/shims/mvnxcron \
+  --data-dir /home/ubuntu/.local/state/mvnxcron \
+  service install --system --service-user ubuntu \
+  --bind 127.0.0.1 --port 57321 \
+  --remote-check-secs 300 --initial-sync-delay-secs 30 --max-parallel 4
+
+sudo systemctl enable --now mvnxcron.service
+sudo systemctl status mvnxcron.service
+sudo journalctl -u mvnxcron.service -f
+```
+
+The installer will **refuse a system service without `--service-user` or an explicit `--data-dir`**, and will refuse `--service-user root`. The service account must already have permission to read/write its private data directory and to run the intended shell and app jobs. Do not store secrets in the unit itself.
+
+**macOS and Windows:** `mvnxcron run` and the CMS work as ordinary processes, but `service install` is intentionally Linux/systemd-only in this version. Configure an OS-native service wrapper yourself (launchd or Task Scheduler/service manager). Do not expect `systemctl` on these platforms.
+
+## 5. Scheduling, missed runs, retries, and history
+
+The scheduler accepts **standard five-field cron expressions**, not seconds or year fields:
+
+| Expression | Meaning |
+|---|---|
+| `0 5 * * *` | Every day at 05:00 in job timezone |
+| `*/5 * * * *` | Every five minutes |
+| `30 9 * * 1-5` | Weekdays at 09:30 |
+| `0 0 1 * *` | First day of the month at midnight |
+
+For each job, local SQLite has a unique execution record keyed by job ID, scheduled minute and trigger. If a record already exists (success or terminal failure), its scheduled cycle is not repeated. A manual `Run now` uses a separate trigger and can be executed regardless of the enabled setting.
+
+**Missed-run recovery (`catch_up=true`):** When a schedule is overdue, run the **most recent due cycle once** if it occurred after the job was created and no record for that cycle exists. Example: a daily 05:00 job starts at 07:00 and has not run for today's 05:00 cycle; it executes after startup. This is **latest-cycle catch-up, not unbounded replay of every missed cycle**. Only SQLite tracks the completed cycle, so the remote is not rewritten after job execution.
+
+**Default `catch_up=false`:** only execute when the latest scheduled minute is at most 59 seconds old; otherwise wait for the next scheduled cycle. **DST behavior:** local timezone calculations follow the timezone database; skipped or duplicated wall-clock times should be reviewed for business-critical schedules.
+
+**Retry policy:** `retries=1` means **one retry after the first failed attempt**, i.e. two attempts maximum. A job can set `retries=0` for no retries, up to `retries=20`. Retries use small exponential backoff. Once exhausted, the cycle is permanently marked `failed`, not automatically re-run. Job attempts are timed out individually (`timeout_secs`, 1..3600). After an unexpected daemon crash, in-progress entries become `interrupted` and are intentionally **not automatically retried** to avoid accidental duplicate external side effects; an administrator can trigger a new manual run.
+
+Task types:
+
+- `shell`: executes a trusted script with `/bin/sh -c` (Windows: `cmd.exe /C`).
+- `http`: request method, URL, optional string-valued headers and body. Only 2xx status counts as success.
+- `exec`: an executable path and a JSON array of separate arguments, no shell interpolation.
+
+Outputs and response bodies are shortened in history to avoid unbounded persisted logs. The task runs with the service account's OS permissions. **Never accept untrusted CMS editors**: running arbitrary shell commands gives the editor the service account's filesystem and network privileges.
+
+## 6. Back up and restore between servers or remote DBs
+
+On the source server:
+
+```sh
+mvnxcron backup --out "$HOME/mvnxcron-jobs.json"
+```
+
+On the destination server: configure its **new remote connection first** (`remote set --from-stdin`), start the destination daemon, then:
+
+```sh
+mvnxcron restore --file "$HOME/mvnxcron-jobs.json"
+mvnxcron sync
+mvnxcron status
+```
+
+The restore replaces all jobs in the selected destination remote with the backup job set. Its remote revision is generated from the destination's current revision; the backup's older revision is **not** replayed. Local execution history and secret files are excluded from backups; use separate secure DB backup tooling if you need history migration.
+
+## 7. Build and package binaries manually for GitHub Releases (no CI)
+
+After `cargo test --all-targets` passes, run the release shell script:
+
+```sh
+sh scripts/build-all.sh --all
+# or, for your host platform only:
+sh scripts/build-all.sh --target x86_64-unknown-linux-gnu
+# or allow unsupported cross-targets to fail while packaging what can be built:
+sh scripts/build-all.sh --all --skip-unavailable
+```
+
+The script builds the following eight target triples:
+
+| OS | Architecture | libc/runtime | Rust target |
+|---|---|---|---|
+| Linux | x86_64 / amd64 | glibc | `x86_64-unknown-linux-gnu` |
+| Linux | aarch64 / arm64 | glibc | `aarch64-unknown-linux-gnu` |
+| Linux | x86_64 / amd64 | musl | `x86_64-unknown-linux-musl` |
+| Linux | aarch64 / arm64 | musl | `aarch64-unknown-linux-musl` |
+| Windows | x86_64 / amd64 | LLVM MinGW (UCRT) | `x86_64-pc-windows-gnullvm` |
+| Windows | aarch64 / arm64 | LLVM MinGW (UCRT) | `aarch64-pc-windows-gnullvm` |
+| macOS | x86_64 / amd64 | Darwin | `x86_64-apple-darwin` |
+| macOS | aarch64 / arm64 | Darwin | `aarch64-apple-darwin` |
+
+**Cross compilation is not automatic.** You must install each target using `rustup target add`, install a compatible C linker and native dependencies, and have platform-specific SDKs. `cargo-zigbuild` (if installed) is selected first for non-host targets, `cross` next, otherwise Cargo uses your configured linker. Apple targets are most reliably built on macOS with a licensed Apple SDK; Windows gnullvm targets require a configured LLVM/MinGW toolchain. A script cannot legally supply an Apple SDK or make all targets work on a bare Linux machine. If a build fails, the script reports it and does **not** fabricate an archive.
+
+Successful assets appear in `dist/`, for example:
+
+```text
+mvnxcron-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+mvnxcron-v0.1.0-aarch64-unknown-linux-musl.tar.gz
+mvnxcron-v0.1.0-x86_64-pc-windows-gnullvm.zip
+mvnxcron-v0.1.0-aarch64-apple-darwin.tar.gz
+```
+
+Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.0` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
+
+### Install the published release through mise
+
+After the Release exists and includes the matching asset:
+
+```sh
+mise use -g github:manhavn/mvnxcron
+mise reshim
+mvnxcron --version
+mvnxcron --help
+```
+
+mise's GitHub backend recognizes release assets by OS, CPU architecture and Linux libc. It normally extracts the executable without custom backend configuration. If more than one binary for a given platform has an ambiguous name, set `asset_pattern` for that tool. See the [official mise GitHub backend documentation](https://mise.jdx.dev/dev-tools/backends/github.html).
+
+**Repository naming:** This code is already configured for `https://github.com/manhavn/mvnxcron`. Create that repository before publishing; the ZIP alone cannot create a GitHub Release.
+
+## 8. Uninstall and hardening
+
+Remove a user service while preserving configuration:
+
+```sh
+mvnxcron service remove
+```
+
+Remove the systemd unit **and purge all known local data**:
+
+```sh
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" uninstall --yes --purge
+# For a system unit:
+sudo /home/ubuntu/.local/share/mise/shims/mvnxcron \
+  --data-dir /home/ubuntu/.local/state/mvnxcron \
+  uninstall --system --yes --purge
+```
+
+This deletes the systemd unit, SQLite cache and history, control credential, database secret file, PID/port metadata, and all files in the selected `mvnxcron` state directory. Safeguards reject purge targets that do not end in `mvnxcron` or point to broad root directories. It **does not** wipe remote database contents, journals that were already exported, backups you copied elsewhere, external script outputs, shell history, or a binary owned by your package manager. For an executable installed with mise:
+
+```sh
+mise uninstall -g github:manhavn/mvnxcron
+# If necessary, remove the GitHub tool entry from your global mise config.
+```
+
+Delete any remote DB account, Firebase token, or previously issued external secrets independently. If the remote credentials are compromised, rotate them at the provider. Uninstall cannot guarantee forensic secure erase on SSDs, snapshots or backups.
+
+Security notes:
+
+1. Unix private files/directories are `0600`/`0700`; **same-user processes and root can still read them**. A binary cannot cryptographically enforce "only this CLI" against another process running with the same OS identity. Windows access depends on profile ACLs; check them for your environment. Consider systemd encrypted credentials or a hardware-backed key store if you require stronger at-rest guarantees.
+2. Leave CMS bound to localhost and use SSH port forwarding; the admin token is a bearer credential. Local control uses a separate random secret and is only served to loopback peers. Both tokens can be stolen by a fully compromised service account.
+3. Use least-privilege database credentials, TLS for remote traffic, dedicated non-root OS accounts, restricted filesystem access, firewall policy and patch management. Do not expose HTTP tasks that can reach sensitive internal endpoints to untrusted editors.
+4. Job scripts and child processes can create output files, spawn grandchildren or leak credentials of their own. This program controls its own state directory, not every side effect generated by a custom job.
+5. Local run history is not replicated. A remote DB outage does **not** stop scheduled jobs already cached locally, but a new CMS configuration change cannot be committed while remote is unreachable.
+
+## Project layout
+
+```text
+src/main.rs       CLI / local control
+src/service.rs    systemd unit generation, mise shim selection
+src/daemon.rs     daemon lifecycle, singleton lock, sync loop, token state
+src/api.rs        authenticated CMS and localhost control APIs
+src/remote.rs     SQL / libSQL / Mongo / Firebase adapters
+src/store.rs      SQLite execution cache, revision metadata, history, secrets
+src/scheduler.rs  cron matching, missed-run recovery, retries, task execution
+src/model.rs      data model and validation
+web/              embedded CMS HTML / CSS / JavaScript
+examples/         remote connection templates + sample portable backup
+scripts/          build / format / test / release packaging
+```
+
+## Known limitations
+
+- **Source not build-verified in the generator's environment.** A real `cargo check`, `cargo test`, and target compilation are mandatory before production usage. Native dependencies and API versions may require adjustments on your OS.
+- This is a **single-daemon** scheduler, not a distributed scheduler; if several servers point to the same remote they each execute jobs in their own local SQLite state. Use separate job namespaces/remote instances or add distributed leases before scaling multiple replicas.
+- Five-field minute-level cron only, **latest due cycle** catch-up only, no unlimited replay, and no guarantee of exactly-once external side effects after process or OS crashes.
+- Remote config is a **single versioned document/row**. The architecture is efficient for up to 5000 jobs but isn't designed for thousands of independently edited jobs per second.
+- `libsql` remote is supported through its HTTP protocol; a local SQLite file is a separate adapter and not a libSQL embedded replica.
+- Firebase bearer renewal, automatic certificate management, encrypted-at-rest secret vaults, launchd installation, Windows Service installation, and resource-isolated child execution are **not** implemented.
+- Automatic cleanup can delete only state owned by mvnxcron itself, not external credentials, remote data, downloaded backups, or arbitrary files produced by user scripts.
+
+---
+
+Licensed under MIT. Contributions, provider integration tests, and production-hardening PRs are welcome.

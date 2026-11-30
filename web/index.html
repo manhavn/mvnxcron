@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0c1220">
+  <title>mvnxcron — Control Center</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+<div id="authScreen" class="auth-screen">
+  <div class="auth-glow"></div>
+  <main class="auth-card">
+    <div class="brand-logo large">M<span>✳</span></div>
+    <p class="eyebrow">SECURE ADMIN ACCESS</p>
+    <h1>Welcome to <span class="accent">mvnxcron</span></h1>
+    <p class="muted">A thoughtful control center for every job in your infrastructure.</p>
+    <div class="terminal"><span>$</span> mvnxcron admin token <button id="copyCommand" class="copy-command" type="button">Copy</button></div>
+    <label for="loginToken">One-time admin token</label>
+    <input id="loginToken" autocomplete="off" spellcheck="false" type="password" placeholder="Paste your token from the CLI">
+    <button id="loginButton" class="btn primary full" type="button">Unlock control center <span>→</span></button>
+    <p class="auth-note">Only one admin token can be active. Your token is held in memory, never browser storage, and disappears on page reload.</p>
+  </main>
+</div>
+<div id="appShell" class="shell hidden">
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-logo">M<span>✳</span></div><div><strong>mvnxcron</strong><small>CONTROL CENTER</small></div></div>
+    <div class="side-label">WORKSPACE</div>
+    <nav id="navigation" aria-label="Main navigation">
+      <button class="nav-btn active" data-tab="dashboard" type="button"><span class="nav-icon">◈</span> Overview</button>
+      <button class="nav-btn" data-tab="jobs" type="button"><span class="nav-icon">▤</span> Jobs <span id="navJobCount" class="nav-pill">0</span></button>
+      <button class="nav-btn" data-tab="activity" type="button"><span class="nav-icon">◷</span> Activity</button>
+      <button class="nav-btn" data-tab="settings" type="button"><span class="nav-icon">⚙</span> Settings</button>
+    </nav>
+    <div class="side-bottom"><div class="live-indicator"><i></i><span>LOCAL ENGINE</span><strong>Running</strong></div><button id="sidebarLogout" class="signout" type="button">↗ &nbsp; Sign out</button></div>
+  </aside>
+  <div class="main-area">
+    <header class="topbar"><div class="topbar-title">Automation workspace <span class="slash">/</span> <strong id="topbarSection">Overview</strong></div><div class="topbar-actions"><span class="environment">● LOCAL-FIRST</span><button class="btn secondary small" id="refreshButton" type="button">↻ Refresh</button></div></header>
+    <main class="content">
+      <section id="tab-dashboard" class="tab-panel">
+        <div class="heading-row"><div><div class="eyebrow">OPERATIONS AT A GLANCE</div><h1>Good to have you here.</h1><p class="muted">Everything your automations need, all in one place.</p></div><button id="dashboardAdd" class="btn primary" type="button">＋ New job</button></div>
+        <div class="stats-grid"><article class="stat-card"><div class="stat-icon indigo">▤</div><p>Total jobs</p><strong id="statTotal">—</strong><small>Configured automations</small></article><article class="stat-card"><div class="stat-icon teal">✓</div><p>Active jobs</p><strong id="statActive">—</strong><small>Enabled and scheduled</small></article><article class="stat-card"><div class="stat-icon amber">◷</div><p>Running now</p><strong id="statRunning">—</strong><small>Currently executing</small></article><article class="stat-card"><div class="stat-icon pink">◉</div><p>Local revision</p><strong id="statRevision">—</strong><small>Remote configuration version</small></article></div>
+        <div class="columns"><article class="panel"><div class="panel-title"><div><h2>Recent activity</h2><p>The latest execution results</p></div><button class="text-button" data-goto="activity" type="button">View all →</button></div><div id="recentRuns" class="run-list"></div></article><article class="panel sync-panel"><div class="panel-title"><div><h2>Sync health</h2><p>Remote-to-local replication</p></div><span class="dot-mark">◌</span></div><div class="sync-illustration"><span class="sync-cloud">☁<small>REMOTE</small></span><span class="sync-arrow">⟷</span><span class="sync-cloud local">▣<small>SQLITE</small></span></div><dl class="details"><div><dt>Remote</dt><dd id="dashRemote">—</dd></div><div><dt>Last successful check</dt><dd id="dashSyncAt">—</dd></div><div><dt>Last configuration update</dt><dd id="dashUpdated">—</dd></div></dl><div class="sync-error" id="dashSyncError"></div><button id="dashboardSync" type="button" class="btn secondary full">↻ Sync remote now</button></article></div>
+      </section>
+      <section id="tab-jobs" class="tab-panel hidden"><div class="heading-row"><div><div class="eyebrow">AUTOMATION LIBRARY</div><h1>Scheduled jobs</h1><p class="muted">Configure tasks, retry policies, and missed-run recovery.</p></div><button id="jobsAdd" class="btn primary" type="button">＋ New job</button></div><div class="panel jobs-panel"><div class="toolbar"><div><h2>All automations</h2><p id="jobSubtitle" class="muted">All jobs from your local cache</p></div><input id="jobSearch" class="search" type="search" placeholder="Search jobs…" aria-label="Search jobs"></div><div id="jobList" class="jobs-list"></div></div></section>
+      <section id="tab-activity" class="tab-panel hidden"><div class="heading-row"><div><div class="eyebrow">EXECUTION TIMELINE</div><h1>Activity log</h1><p class="muted">Every run, attempt, and final outcome is stored locally.</p></div><button id="activityRefresh" class="btn secondary" type="button">↻ Reload</button></div><div class="panel"><div class="panel-title"><div><h2>Recent executions</h2><p>The most recent 200 entries</p></div></div><div id="activityList" class="activity-list"></div></div></section>
+      <section id="tab-settings" class="tab-panel hidden"><div class="heading-row"><div><div class="eyebrow">MAINTENANCE</div><h1>Workspace settings</h1><p class="muted">Keep your configuration portable and your access secure.</p></div></div><div class="settings-grid"><article class="panel setting-card"><div class="setting-icon">⇩</div><h2>Export configuration</h2><p>Download a JSON backup of your jobs. Connection secrets and local execution history are never included.</p><button id="downloadBackup" class="btn secondary" type="button">Download JSON backup</button></article><article class="panel setting-card"><div class="setting-icon">⇧</div><h2>Restore configuration</h2><p>Import a backup into the currently connected remote database. This replaces its existing job configuration.</p><label for="uploadBackup" class="btn secondary upload-label">Choose backup file</label><input id="uploadBackup" type="file" accept=".json,application/json" class="visually-hidden"></article><article class="panel setting-card"><div class="setting-icon">⟳</div><h2>Force sync</h2><p>Fetch the current remote configuration immediately instead of waiting for the next five-minute revision check.</p><button id="settingsSync" class="btn secondary" type="button">Sync remote now</button></article><article class="panel setting-card danger"><div class="setting-icon">⚿</div><h2>End this admin session</h2><p>Invalidate the only active token. Access requires a fresh token from the CLI.</p><button id="settingsLogout" class="btn danger-button" type="button">Revoke token and sign out</button></article></div></section>
+    </main>
+    <footer>mvnxcron <span>•</span> Local-first scheduling <span>•</span> © 2026 manhavn</footer>
+  </div>
+</div>
+<div id="editorBackdrop" class="modal-backdrop hidden"><div class="editor-modal" role="dialog" aria-modal="true" aria-labelledby="editorTitle"><div class="modal-head"><div><div class="eyebrow">AUTOMATION EDITOR</div><h2 id="editorTitle">New job</h2></div><button id="closeEditor" class="icon-button" type="button" aria-label="Close editor">×</button></div>
+<form id="jobForm"><input id="editId" type="hidden"><div class="form-grid"><div class="field wide"><label for="editName">Job name</label><input id="editName" maxlength="160" required placeholder="Nightly database backup"></div><div class="field"><label for="editCron">Cron schedule (five fields)</label><input id="editCron" required placeholder="0 5 * * *"><small>Minute · Hour · Day · Month · Weekday</small></div><div class="field"><label for="editTimezone">Timezone</label><input id="editTimezone" required placeholder="Asia/Bangkok"><small>IANA timezone (e.g. UTC)</small></div><div class="field"><label for="editRetries">Retries after failure</label><input id="editRetries" type="number" min="0" max="20" value="1" required></div><div class="field"><label for="editTimeout">Attempt timeout (seconds)</label><input id="editTimeout" type="number" min="1" max="3600" value="60" required></div></div>
+<div class="switch-row"><div><strong>Job enabled</strong><p>Execute this job on its schedule</p></div><input id="editEnabled" type="checkbox" checked></div><div class="switch-row"><div><strong>Run missed schedule</strong><p>Execute the latest overdue cycle once when not yet completed</p></div><input id="editCatchUp" type="checkbox"></div>
+<div class="section-divider"><strong>Task configuration</strong><span>What should this job execute?</span></div><div class="field"><label for="editKind">Task type</label><select id="editKind"><option value="shell">Shell script</option><option value="http">HTTP request</option><option value="exec">Execute an application</option></select></div>
+<div id="taskShell" class="task-fields"><div class="field"><label for="editScript">Shell commands</label><textarea id="editScript" rows="6" spellcheck="false" placeholder="#!/bin/sh\n/usr/local/bin/backup.sh"></textarea><small>Runs via /bin/sh -c on Unix (cmd.exe /C on Windows). Only trusted administrators should edit jobs.</small></div></div>
+<div id="taskHttp" class="task-fields hidden"><div class="form-grid"><div class="field"><label for="editMethod">Method</label><select id="editMethod"><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option></select></div><div class="field"><label for="editUrl">Request URL</label><input id="editUrl" type="url" placeholder="https://api.example.com/jobs"></div></div><div class="field"><label for="editHeaders">Headers (JSON object)</label><textarea id="editHeaders" rows="3" spellcheck="false" placeholder='{"Content-Type":"application/json"}'></textarea></div><div class="field"><label for="editBody">Request body (optional)</label><textarea id="editBody" rows="4" spellcheck="false"></textarea></div></div>
+<div id="taskExec" class="task-fields hidden"><div class="field"><label for="editProgram">Application path</label><input id="editProgram" placeholder="/usr/local/bin/my-worker"></div><div class="field"><label for="editArgs">Arguments (JSON array)</label><textarea id="editArgs" rows="3" spellcheck="false" placeholder='["--config", "/etc/my-app/config.json"]'></textarea><small>Arguments are passed directly without shell expansion.</small></div></div>
+<div class="modal-actions"><button id="cancelEditor" type="button" class="btn secondary">Cancel</button><button id="saveEditor" type="submit" class="btn primary">Save automation</button></div></form></div></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

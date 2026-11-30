@@ -1,0 +1,10 @@
+/target
+/dist
+/.env
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.secret
+/local-state/
+.DS_Store

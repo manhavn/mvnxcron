@@ -1,0 +1,7 @@
+{
+  "provider": "mongo",
+  "url": "mongodb+srv://DB_USER:DB_PASSWORD@cluster.example.mongodb.net/?retryWrites=true&w=majority",
+  "token": "",
+  "database": "mvnxcron",
+  "namespace": "mvnxcron"
+}

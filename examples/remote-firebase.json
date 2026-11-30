@@ -1,0 +1,7 @@
+{
+  "provider": "firebase",
+  "url": "https://YOUR_PROJECT-default-rtdb.asia-southeast1.firebasedatabase.app",
+  "token": "REPLACE_WITH_VALID_FIREBASE_ID_OR_OAUTH_ACCESS_TOKEN",
+  "database": "",
+  "namespace": "mvnxcron"
+}

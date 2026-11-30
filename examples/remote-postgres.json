@@ -1,0 +1,7 @@
+{
+  "provider": "postgres",
+  "url": "postgres://DB_USER:DB_PASSWORD@db.example.com:5432/mvnxcron?sslmode=require",
+  "token": "",
+  "database": "",
+  "namespace": "mvnxcron"
+}

@@ -1,0 +1,7 @@
+{
+  "provider": "libsql",
+  "url": "libsql://YOUR_DATABASE.turso.io",
+  "token": "REPLACE_WITH_LIBSQL_AUTH_TOKEN",
+  "database": "",
+  "namespace": "mvnxcron"
+}
