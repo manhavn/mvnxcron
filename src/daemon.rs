@@ -1,4 +1,10 @@
-use crate::{api, model::{Manifest, RemoteConfig}, remote::Remote, scheduler, store::{Paths, Store}};
+use crate::{
+    api,
+    model::{Manifest, RemoteConfig},
+    remote::Remote,
+    scheduler,
+    store::{Paths, Store},
+};
 use anyhow::{anyhow, bail, Context as _, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
@@ -18,14 +24,11 @@ pub struct App {
     pub capacity: Arc<Semaphore>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SyncState {
     pub last_check_ms: Option<i64>,
     pub last_success_ms: Option<i64>,
     pub last_error: Option<String>,
-}
-impl Default for SyncState {
-    fn default() -> Self { Self { last_check_ms: None, last_success_ms: None, last_error: None } }
 }
 
 impl App {
@@ -33,7 +36,9 @@ impl App {
         let store = Store::open(&paths)?;
         let control_secret = paths.control_secret()?;
         Ok(Self {
-            paths, store, control_secret,
+            paths,
+            store,
+            control_secret,
             token: Arc::new(RwLock::new(None)),
             mutation: Arc::new(Mutex::new(())),
             sync_state: Arc::new(RwLock::new(SyncState::default())),
@@ -42,19 +47,31 @@ impl App {
         })
     }
     pub async fn rotate_token(&self) -> String {
-        let mut bytes = [0u8; 32]; rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
         let token = URL_SAFE_NO_PAD.encode(bytes);
         *self.token.write().await = Some(token.clone());
         token
     }
-    pub async fn revoke_token(&self) { *self.token.write().await = None; }
+    pub async fn revoke_token(&self) {
+        *self.token.write().await = None;
+    }
     pub fn remote_identity(&self) -> Result<String> {
-        let cfg = self.paths.remote_config()?.context("Remote not configured")?;
-        let identity = format!("{:?}|{}|{}|{}", cfg.provider, cfg.url, cfg.database, cfg.namespace);
+        let cfg = self
+            .paths
+            .remote_config()?
+            .context("Remote not configured")?;
+        let identity = format!(
+            "{:?}|{}|{}|{}",
+            cfg.provider, cfg.url, cfg.database, cfg.namespace
+        );
         Ok(format!("{:x}", sha2::Sha256::digest(identity.as_bytes())))
     }
     pub async fn remote(&self) -> Result<Remote> {
-        let cfg: RemoteConfig = self.paths.remote_config()?.context("Remote is not configured: mvnxcron remote set --from-stdin")?;
+        let cfg: RemoteConfig = self
+            .paths
+            .remote_config()?
+            .context("Remote is not configured: mvnxcron remote set --from-stdin")?;
         Remote::new(cfg)
     }
     pub async fn sync_once(&self, force: bool) -> Result<bool> {
@@ -63,36 +80,58 @@ impl App {
         let mut state = self.sync_state.write().await;
         state.last_check_ms = Some(crate::model::now_ms());
         match &result {
-            Ok(_) => { state.last_error = None; state.last_success_ms = state.last_check_ms; }
+            Ok(_) => {
+                state.last_error = None;
+                state.last_success_ms = state.last_check_ms;
+            }
             Err(e) => {
                 let mut message = format!("{e:#}");
                 if let Ok(Some(cfg)) = self.paths.remote_config() {
-                    if !cfg.url.is_empty() { message = message.replace(&cfg.url, "[remote-url]"); }
-                    if !cfg.token.is_empty() { message = message.replace(&cfg.token, "[redacted]"); }
+                    if !cfg.url.is_empty() {
+                        message = message.replace(&cfg.url, "[remote-url]");
+                    }
+                    if !cfg.token.is_empty() {
+                        message = message.replace(&cfg.token, "[redacted]");
+                    }
                 }
                 state.last_error = Some(message);
-            },
+            }
         }
         result
     }
     async fn sync_once_locked(&self, force: bool) -> Result<bool> {
-        if self.paths.remote_config()?.is_none() { bail!("Remote is not configured"); }
+        if self.paths.remote_config()?.is_none() {
+            bail!("Remote is not configured");
+        }
         let remote = self.remote().await?;
         let head = remote.head().await?;
         let local = self.store.snapshot()?;
         let identity = self.remote_identity()?;
         let old_identity = self.store.get_meta("remote_identity")?;
-        if !force && head.revision == local.revision && old_identity.as_deref() == Some(identity.as_str()) { return Ok(false); }
+        if !force
+            && head.revision == local.revision
+            && old_identity.as_deref() == Some(identity.as_str())
+        {
+            return Ok(false);
+        }
         let manifest = remote.load().await?;
-        if head.revision != manifest.revision { bail!("Inconsistent remote revision during read; retry later"); }
+        if head.revision != manifest.revision {
+            bail!("Inconsistent remote revision during read; retry later");
+        }
         self.store.save_manifest(&manifest)?;
         self.store.set_meta("remote_identity", &identity)?;
-        tracing::info!(revision = manifest.revision, jobs = manifest.jobs.len(), "Applied remote configuration snapshot");
+        tracing::info!(
+            revision = manifest.revision,
+            jobs = manifest.jobs.len(),
+            "Applied remote configuration snapshot"
+        );
         Ok(true)
     }
     /// Only call this method from an authenticated CMS mutation/restore handler.
     pub async fn update_manifest<F>(&self, edit: F) -> Result<Manifest>
-    where F: FnOnce(&mut Manifest) -> Result<()> {
+    where
+        F: FnOnce(&mut Manifest) -> Result<()>,
+    {
         let _guard = self.mutation.lock().await;
         let remote = self.remote().await?;
         let mut manifest = remote.load().await?;
@@ -104,16 +143,32 @@ impl App {
         remote.save(old_rev, &manifest).await?;
         // If the local cache update fails, the next poll can still recover from remote.
         self.store.save_manifest(&manifest)?;
-        self.store.set_meta("remote_identity", &self.remote_identity()?)?;
+        self.store
+            .set_meta("remote_identity", &self.remote_identity()?)?;
         Ok(manifest)
     }
 }
 
-pub async fn run(paths: Paths, bind: String, port: u16, interval: u64, delay: u64, max_parallel: usize) -> Result<()> {
-    if port < 10000 { bail!("Port must be a five-digit value (10000..65535)"); }
-    if interval < 30 { bail!("Remote polling interval must be at least 30 seconds"); }
-    if max_parallel == 0 || max_parallel > 64 { bail!("max-parallel must be 1..64"); }
-    let addr: SocketAddr = format!("{bind}:{port}").parse().context("Invalid bind address")?;
+pub async fn run(
+    paths: Paths,
+    bind: String,
+    port: u16,
+    interval: u64,
+    delay: u64,
+    max_parallel: usize,
+) -> Result<()> {
+    if port < 10000 {
+        bail!("Port must be a five-digit value (10000..65535)");
+    }
+    if interval < 30 {
+        bail!("Remote polling interval must be at least 30 seconds");
+    }
+    if max_parallel == 0 || max_parallel > 64 {
+        bail!("max-parallel must be 1..64");
+    }
+    let addr: SocketAddr = format!("{bind}:{port}")
+        .parse()
+        .context("Invalid bind address")?;
     if !addr.ip().is_loopback() {
         tracing::warn!("CMS exposed on a non-loopback address. Use an HTTPS reverse proxy and firewall; bearer tokens otherwise traverse unencrypted networks.");
     }
@@ -124,14 +179,28 @@ pub async fn run(paths: Paths, bind: String, port: u16, interval: u64, delay: u6
     #[cfg(unix)]
     let lock_file = {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(&lock_path)?
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?
     };
     #[cfg(not(unix))]
-    let lock_file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
-    fs2::FileExt::try_lock_exclusive(&lock_file).context("Another mvnxcron daemon already holds the data-directory lock")?;
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    fs2::FileExt::try_lock_exclusive(&lock_file)
+        .context("Another mvnxcron daemon already holds the data-directory lock")?;
     let app = App::new(paths.clone(), max_parallel)?;
     // Binding before writing the port file avoids a stale advertised daemon port.
-    let listener = tokio::net::TcpListener::bind(addr).await.context("Cannot bind CMS listener (already running?)")?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .context("Cannot bind CMS listener (already running?)")?;
     crate::store::write_private(&paths.port_file(), port.to_string().as_bytes())?;
     let poller = app.clone();
     tokio::spawn(async move {
@@ -144,22 +213,32 @@ pub async fn run(paths: Paths, bind: String, port: u16, interval: u64, delay: u6
         }
     });
     let scheduler_app = app.clone();
-    tokio::spawn(async move { scheduler::schedule_loop(scheduler_app).await; });
+    tokio::spawn(async move {
+        scheduler::schedule_loop(scheduler_app).await;
+    });
     tracing::info!(addr = %addr, "mvnxcron daemon started; cached jobs are immediately available");
     let router = api::router(app);
-    let result = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal()).await;
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
     let _ = std::fs::remove_file(paths.port_file());
     result.map_err(|e| anyhow!(e))
 }
 
 async fn shutdown_signal() {
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
     }
-    #[cfg(not(unix))] { let _ = tokio::signal::ctrl_c().await; }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -167,7 +246,10 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn rotating_token_revokes_previous() {
-        let paths = Paths { root: std::env::temp_dir().join(format!("mvnxcron-token-test-{}", uuid::Uuid::new_v4())) };
+        let paths = Paths {
+            root: std::env::temp_dir()
+                .join(format!("mvnxcron-token-test-{}", uuid::Uuid::new_v4())),
+        };
         let app = App::new(paths.clone(), 2).unwrap();
         let first = app.rotate_token().await;
         let second = app.rotate_token().await;
