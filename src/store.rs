@@ -230,6 +230,37 @@ impl Store {
         })
     }
     pub fn claim(&self, job: &Job, slot_ms: i64, trigger: &str) -> Result<Option<RunRecord>> {
+        let db = self.lock()?;
+        Self::insert_claim(&db, job, slot_ms, trigger)
+    }
+
+    /// Claim a scheduled run only if the job remains enabled and unchanged in
+    /// the local database. This lookup and insertion share the SQLite mutex,
+    /// preventing a remote sync from disabling or replacing the job between them.
+    pub fn claim_current_scheduled(&self, job: &Job, slot_ms: i64) -> Result<Option<RunRecord>> {
+        if !job.enabled {
+            return Ok(None);
+        }
+        let db = self.lock()?;
+        let current_doc: Option<String> = db
+            .query_row("SELECT doc FROM jobs WHERE id=?", [job.id.as_str()], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let expected_doc = serde_json::to_string(job)?;
+        if current_doc.as_deref() != Some(expected_doc.as_str()) {
+            // Disabled, deleted, or edited after the scheduler loaded its list.
+            return Ok(None);
+        }
+        Self::insert_claim(&db, job, slot_ms, "cron")
+    }
+
+    fn insert_claim(
+        db: &Connection,
+        job: &Job,
+        slot_ms: i64,
+        trigger: &str,
+    ) -> Result<Option<RunRecord>> {
         let item = RunRecord {
             id: uuid::Uuid::new_v4().to_string(),
             job_id: job.id.clone(),
@@ -243,7 +274,7 @@ impl Store {
             duration_ms: None,
             message: String::new(),
         };
-        let inserted = self.lock()?.execute(
+        let inserted = db.execute(
             "INSERT OR IGNORE INTO runs(id, job_id, job_name, slot_ms, trigger, status, attempts, started_at_ms, message)
             VALUES(?,?,?,?,?,?,?,?,?)",
             params![item.id, item.job_id, item.job_name, item.slot_ms, item.trigger, item.status, item.attempts, item.started_at_ms, item.message])?;
@@ -410,6 +441,71 @@ mod tests {
                 args: vec![],
             },
         }
+    }
+
+    #[test]
+    fn scheduled_claim_requires_job_still_enabled_after_sync() {
+        let p = Paths {
+            root: std::env::temp_dir().join(format!(
+                "mvnxcron-sync-enabled-test-{}",
+                uuid::Uuid::new_v4()
+            )),
+            local_db_override: None,
+        };
+        let s = Store::open(&p).unwrap();
+        let mut original = make_test_job("job-a", "Job A");
+        original.catch_up = true;
+        let save = |job: Option<Job>, revision| {
+            s.save_manifest(&Manifest {
+                revision,
+                updated_at_ms: revision,
+                jobs: job.into_iter().collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        };
+
+        save(Some(original.clone()), 1);
+        let mut disabled = original.clone();
+        disabled.enabled = false;
+        disabled.updated_at_ms = 2;
+        save(Some(disabled), 2);
+        assert!(s
+            .claim_current_scheduled(&original, 1_000)
+            .unwrap()
+            .is_none());
+        assert!(s
+            .claim_current_scheduled(&original, 2_000)
+            .unwrap()
+            .is_none());
+
+        save(None, 3);
+        assert!(s
+            .claim_current_scheduled(&original, 3_000)
+            .unwrap()
+            .is_none());
+
+        let mut changed = original.clone();
+        changed.cron = "0 5 * * *".into();
+        changed.updated_at_ms = 4;
+        save(Some(changed), 4);
+        assert!(s
+            .claim_current_scheduled(&original, 4_000)
+            .unwrap()
+            .is_none());
+
+        save(Some(original.clone()), 5);
+        assert!(s
+            .claim_current_scheduled(&original, 5_000)
+            .unwrap()
+            .is_some());
+        assert!(s
+            .claim_current_scheduled(&original, 5_000)
+            .unwrap()
+            .is_none());
+
+        drop(s);
+        fs::remove_dir_all(&p.root).unwrap();
     }
 
     #[test]

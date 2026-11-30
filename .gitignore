@@ -8,3 +8,4 @@
 *.secret
 /local-state/
 .DS_Store
+.intentionally-empty-file.o

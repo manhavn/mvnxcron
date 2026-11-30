@@ -9,8 +9,13 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
 use sha2::Digest;
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 
 #[derive(Clone)]
 pub struct App {
@@ -203,25 +208,46 @@ pub async fn run(
         .await
         .context("Cannot bind CMS listener (already running?)")?;
     crate::store::write_private(&paths.port_file(), port.to_string().as_bytes())?;
-    if !no_remote_sync {
+    // Release missed-run recovery only after a SUCCESSFUL remote sync, so the
+    // local cache has the remote's latest enabled/disabled/deleted job states.
+    // A failed attempt does not release catch-up; the poller keeps retrying.
+    let first_sync_done = if !no_remote_sync {
+        let (first_sync_tx, first_sync_rx) = watch::channel(None::<Instant>);
         let poller = app.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(delay)).await;
+            let mut first_sync_successful = false;
             loop {
-                if poller.sync_once(false).await.is_err() {
-                    tracing::warn!("Remote sync check failed; continuing from local SQLite cache (see CMS status for details)");
+                match poller.sync_once(false).await {
+                    Ok(_) if !first_sync_successful => {
+                        // sync_once returns Ok(false) when revisions already match;
+                        // that also confirms the remote state is current.
+                        first_sync_tx.send_replace(Some(Instant::now()));
+                        first_sync_successful = true;
+                        tracing::info!(
+                            "First remote sync succeeded; missed-run recovery will wait another 10 seconds"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error=%e,
+                            "Remote sync check failed; missed-run recovery remains paused until a successful sync (on-time jobs can still run from SQLite)"
+                        );
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(interval)).await;
             }
         });
+        Some(first_sync_rx)
     } else {
         tracing::info!(
             "Background remote sync disabled (--no-remote-sync); serving cached jobs only"
         );
-    }
+        None
+    };
     let scheduler_app = app.clone();
     tokio::spawn(async move {
-        scheduler::schedule_loop(scheduler_app).await;
+        scheduler::schedule_loop(scheduler_app, first_sync_done).await;
     });
     tracing::info!(addr = %addr, "mvnxcron daemon started; cached jobs are immediately available");
     let router = api::router(app);
