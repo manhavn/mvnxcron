@@ -7,7 +7,7 @@ VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
 BIN=mvnxcron
 DIST="$(pwd)/dist"
 HOST=$(rustc -vV | sed -n 's/^host: //p')
-TARGETS='x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm x86_64-apple-darwin aarch64-apple-darwin'
+TARGETS='x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin'
 SKIP=0
 TEST=1
 while [ "$#" -gt 0 ]; do
@@ -25,26 +25,74 @@ mkdir -p "$DIST"
 if [ "$TEST" -eq 1 ]; then
   cargo test --all-targets
 fi
+find_zigbuild() {
+  if command -v mise >/dev/null 2>&1; then
+    _mise_dir=$(mise where cargo:cargo-zigbuild 2>/dev/null || true)
+    if [ -n "$_mise_dir" ] && [ -x "$_mise_dir/bin/cargo-zigbuild" ]; then
+      printf '%s\n' "$_mise_dir/bin/cargo-zigbuild"
+      return
+    fi
+  fi
+  command -v cargo-zigbuild 2>/dev/null || true
+}
+ZIGBUILD_BIN=$(find_zigbuild)
+
+build_target() {
+  _target="$1"
+  if [ "$_target" = "$HOST" ]; then
+    cargo build --release --target "$_target"
+    return
+  fi
+  case "$_target" in
+    aarch64-pc-windows-msvc)
+      if command -v cargo-xwin >/dev/null 2>&1; then
+        _xwin_dir="${XWIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin}/xwin"
+        if [ -d "$_xwin_dir/sdk/include/um" ]; then
+          CPPFLAGS_aarch64_pc_windows_msvc="${CPPFLAGS_aarch64_pc_windows_msvc:+$CPPFLAGS_aarch64_pc_windows_msvc }-idirafter $_xwin_dir/sdk/include/um -idirafter $_xwin_dir/sdk/include/shared -idirafter $_xwin_dir/sdk/include/ucrt -idirafter $_xwin_dir/crt/include" \
+            cargo xwin build --cross-compiler clang --release --target "$_target"
+        else
+          cargo xwin build --cross-compiler clang --release --target "$_target"
+        fi
+        return
+      fi
+      ;;
+    *-windows-msvc*)
+      if command -v cargo-xwin >/dev/null 2>&1; then
+        cargo xwin build --release --target "$_target"
+        return
+      fi
+      ;;
+  esac
+  if [ -n "$ZIGBUILD_BIN" ]; then
+    case "$_target" in
+      *-apple-darwin*)
+        # For Apple targets, the host must still provide a valid licensed Apple SDK.
+        if [ -z "${SDKROOT:-}" ]; then
+          _sdkroot=''
+          for _candidate in "$HOME/.sdk"/MacOSX*.sdk; do
+            [ -d "$_candidate" ] && _sdkroot="$_candidate"
+          done
+          if [ -n "$_sdkroot" ]; then
+            SDKROOT="$_sdkroot" "$ZIGBUILD_BIN" zigbuild --release --target "$_target"
+            return
+          fi
+        fi
+        ;;
+    esac
+    "$ZIGBUILD_BIN" zigbuild --release --target "$_target"
+  elif command -v cross >/dev/null 2>&1; then
+    cross build --release --target "$_target"
+  else
+    cargo build --release --target "$_target"
+  fi
+}
+
 SUCCESS=0
 FAIL=0
 for TARGET in $TARGETS; do
   echo "=== Building $TARGET ==="
   rustup target add "$TARGET" || { echo "Rust target unavailable: $TARGET" >&2; FAIL=$((FAIL+1)); [ "$SKIP" -eq 1 ] && continue || exit 1; }
-  if [ "$TARGET" = "$HOST" ]; then
-    BUILD_COMMAND=cargo
-    BUILD_ARG=build
-  elif command -v cargo-zigbuild >/dev/null 2>&1; then
-    # For Apple targets, the host must still provide a valid licensed Apple SDK.
-    BUILD_COMMAND=cargo
-    BUILD_ARG=zigbuild
-  elif command -v cross >/dev/null 2>&1; then
-    BUILD_COMMAND=cross
-    BUILD_ARG=build
-  else
-    BUILD_COMMAND=cargo
-    BUILD_ARG=build
-  fi
-  if ! "$BUILD_COMMAND" "$BUILD_ARG" --release --target "$TARGET"; then
+  if ! build_target "$TARGET"; then
     echo "FAILED: $TARGET (check linker, SDK, Rust target, and native dependencies)" >&2
     FAIL=$((FAIL+1))
     [ "$SKIP" -eq 1 ] && continue || exit 1

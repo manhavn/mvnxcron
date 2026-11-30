@@ -235,19 +235,19 @@ The script builds the following eight target triples:
 | Linux | aarch64 / arm64 | glibc | `aarch64-unknown-linux-gnu` |
 | Linux | x86_64 / amd64 | musl | `x86_64-unknown-linux-musl` |
 | Linux | aarch64 / arm64 | musl | `aarch64-unknown-linux-musl` |
-| Windows | x86_64 / amd64 | LLVM MinGW (UCRT) | `x86_64-pc-windows-gnullvm` |
-| Windows | aarch64 / arm64 | LLVM MinGW (UCRT) | `aarch64-pc-windows-gnullvm` |
+| Windows | x86_64 / amd64 | MSVC | `x86_64-pc-windows-msvc` |
+| Windows | aarch64 / arm64 | MSVC | `aarch64-pc-windows-msvc` |
 | macOS | x86_64 / amd64 | Darwin | `x86_64-apple-darwin` |
 | macOS | aarch64 / arm64 | Darwin | `aarch64-apple-darwin` |
 
-**Cross compilation is not automatic.** You must install each target using `rustup target add`, install a compatible C linker and native dependencies, and have platform-specific SDKs. `cargo-zigbuild` (if installed) is selected first for non-host targets, `cross` next, otherwise Cargo uses your configured linker. Apple targets are most reliably built on macOS with a licensed Apple SDK; Windows gnullvm targets require a configured LLVM/MinGW toolchain. A script cannot legally supply an Apple SDK or make all targets work on a bare Linux machine. If a build fails, the script reports it and does **not** fabricate an archive.
+**Cross compilation is not automatic.** You must install each target using `rustup target add`, install a compatible C linker and native dependencies, and have platform-specific SDKs. `cargo-xwin` (if installed) is used for `*-windows-msvc` targets, `cargo-zigbuild` for other non-host targets (auto-detecting `SDKROOT` from `$HOME/.sdk/MacOSX*.sdk` when unset for Apple targets), `cross` next, otherwise Cargo uses your configured linker. Apple targets are most reliably built on macOS with a licensed Apple SDK (or a valid SDK pointed to by `SDKROOT`); Windows MSVC targets require `cargo-xwin` with cached Windows SDK/CRT or an MSVC toolchain. A script cannot legally supply an Apple SDK or make all targets work on a bare Linux machine. If a build fails, the script reports it and does **not** fabricate an archive.
 
 Successful assets appear in `dist/`, for example:
 
 ```text
 mvnxcron-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 mvnxcron-v0.1.0-aarch64-unknown-linux-musl.tar.gz
-mvnxcron-v0.1.0-x86_64-pc-windows-gnullvm.zip
+mvnxcron-v0.1.0-x86_64-pc-windows-msvc.zip
 mvnxcron-v0.1.0-aarch64-apple-darwin.tar.gz
 ```
 
