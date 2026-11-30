@@ -1,4 +1,7 @@
-use crate::store::Paths;
+use crate::{
+    model::{RemoteConfig, RemoteProvider},
+    store::Paths,
+};
 use anyhow::{bail, Context, Result};
 use std::{
     fs,
@@ -6,42 +9,265 @@ use std::{
     process::Command,
 };
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+impl LogLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Compact,
+    Full,
+    Pretty,
+}
+impl LogFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Full => "full",
+            Self::Pretty => "pretty",
+        }
+    }
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct LogArgs {
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "LEVEL",
+        env = "MVNXCRON_LOG_LEVEL",
+        help = "Log verbosity level (overrides RUST_LOG). Use 'off' to disable logs."
+    )]
+    pub log_level: Option<LogLevel>,
+    #[arg(
+        long,
+        global = true,
+        env = "MVNXCRON_NO_LOG",
+        help = "Disable all CLI and daemon tracing logs."
+    )]
+    pub no_log: bool,
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "MVNXCRON_QUIET",
+        help = "Disable all logs and suppress non-essential CLI status messages."
+    )]
+    pub quiet: bool,
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = LogFormat::Compact,
+        value_name = "FORMAT",
+        env = "MVNXCRON_LOG_FORMAT",
+        help = "Log output format."
+    )]
+    pub log_format: LogFormat,
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        env = "MVNXCRON_LOG_FILE",
+        help = "Append logs to FILE instead of stderr (created with 0600 on Unix)."
+    )]
+    pub log_file: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        env = "MVNXCRON_NO_COLOR",
+        help = "Disable ANSI colors in log output."
+    )]
+    pub no_color: bool,
+}
+impl LogArgs {
+    pub fn as_args(&self) -> Vec<String> {
+        if self.no_log {
+            return vec!["--no-log".into()];
+        }
+        if self.quiet {
+            return vec!["--quiet".into()];
+        }
+        let mut args = Vec::new();
+        if let Some(level) = self.log_level {
+            args.push("--log-level".into());
+            args.push(level.as_str().into());
+        }
+        if self.log_format != LogFormat::Compact {
+            args.push("--log-format".into());
+            args.push(self.log_format.as_str().into());
+        }
+        if let Some(ref file) = self.log_file {
+            args.push("--log-file".into());
+            args.push(file.to_string_lossy().into_owned());
+        }
+        if self.no_color {
+            args.push("--no-color".into());
+        }
+        args
+    }
+}
+
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct RemoteOverrideArgs {
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "MVNXCRON_REMOTE_FILE",
+        help = "Load and save remote DB config from a JSON file before starting."
+    )]
+    pub remote_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "PROVIDER",
+        env = "MVNXCRON_REMOTE_PROVIDER",
+        help = "Remote database provider to save before starting (requires --remote-url)."
+    )]
+    pub remote_provider: Option<RemoteProvider>,
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "MVNXCRON_REMOTE_URL",
+        help = "Remote database URL/path (prefer 'remote set --from-stdin' or env vars in production)."
+    )]
+    pub remote_url: Option<String>,
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        default_value = "",
+        env = "MVNXCRON_REMOTE_TOKEN",
+        help = "Auth token for libSQL/Firebase when using --remote-provider."
+    )]
+    pub remote_token: String,
+    #[arg(
+        long,
+        value_name = "NAME",
+        default_value = "",
+        env = "MVNXCRON_REMOTE_DATABASE",
+        help = "Logical database name (required for MongoDB)."
+    )]
+    pub remote_database: String,
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "mvnxcron",
+        env = "MVNXCRON_REMOTE_NAMESPACE",
+        help = "Namespace / Firebase RTDB root path."
+    )]
+    pub remote_namespace: String,
+}
+impl RemoteOverrideArgs {
+    pub fn is_specified(&self) -> bool {
+        self.remote_file.is_some() || self.remote_provider.is_some() || self.remote_url.is_some()
+    }
+    pub fn resolve(&self) -> Result<Option<RemoteConfig>> {
+        if let Some(ref path) = self.remote_file {
+            let bytes = fs::read(path)
+                .with_context(|| format!("Reading remote config file: {}", path.display()))?;
+            let cfg: RemoteConfig = serde_json::from_slice(&bytes)
+                .with_context(|| format!("Invalid remote config JSON in {}", path.display()))?;
+            cfg.validate()?;
+            return Ok(Some(cfg));
+        }
+        if let Some(provider) = self.remote_provider {
+            let url = self
+                .remote_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("--remote-provider requires --remote-url")?
+                .to_owned();
+            let namespace = if self.remote_namespace.is_empty() {
+                "mvnxcron".to_owned()
+            } else {
+                self.remote_namespace.clone()
+            };
+            let cfg = RemoteConfig {
+                provider,
+                url,
+                token: self.remote_token.clone(),
+                database: self.remote_database.clone(),
+                namespace,
+            };
+            cfg.validate()?;
+            return Ok(Some(cfg));
+        }
+        if self.remote_url.is_some() {
+            bail!("--remote-url requires --remote-provider");
+        }
+        Ok(None)
+    }
+}
+
 #[derive(clap::Args, Debug, Clone)]
 pub struct RunArgs {
     #[arg(
         long,
         default_value = "127.0.0.1",
+        env = "MVNXCRON_BIND",
         help = "CMS bind IP. Use loopback with SSH tunnelling by default."
     )]
     pub bind: String,
     #[arg(
         long,
         default_value_t = 57321,
+        env = "MVNXCRON_PORT",
         help = "CMS five-digit TCP port (10000..65535)."
     )]
     pub port: u16,
     #[arg(
         long,
         default_value_t = 300,
+        env = "MVNXCRON_REMOTE_CHECK_SECS",
         help = "Seconds between lightweight remote revision polls (minimum 30)."
     )]
     pub remote_check_secs: u64,
     #[arg(
         long,
         default_value_t = 30,
+        env = "MVNXCRON_INITIAL_SYNC_DELAY_SECS",
         help = "Delay in seconds before the first remote sync after daemon start."
     )]
     pub initial_sync_delay_secs: u64,
     #[arg(
         long,
         default_value_t = 4,
+        env = "MVNXCRON_MAX_PARALLEL",
         help = "Maximum number of jobs running in parallel (1..64)."
     )]
     pub max_parallel: usize,
+    #[arg(
+        long,
+        env = "MVNXCRON_NO_REMOTE_SYNC",
+        help = "Disable periodic background remote polling (use local cache and manual 'mvnxcron sync' only)."
+    )]
+    pub no_remote_sync: bool,
+    #[command(flatten)]
+    pub remote: RemoteOverrideArgs,
 }
 impl RunArgs {
     pub fn as_args(&self) -> Vec<String> {
-        vec![
+        let mut args = vec![
             "run".into(),
             "--bind".into(),
             self.bind.clone(),
@@ -53,13 +279,46 @@ impl RunArgs {
             self.initial_sync_delay_secs.to_string(),
             "--max-parallel".into(),
             self.max_parallel.to_string(),
-        ]
+        ];
+        if self.no_remote_sync {
+            args.push("--no-remote-sync".into());
+        }
+        args
     }
 }
+
+const SERVICE_INSTALL_EXAMPLES: &str = "\
+Examples:
+  # Install user service with full flags (data-dir, local-db, runtime, log file)
+  mvnxcron --data-dir \"$HOME/.local/state/mvnxcron\" \\
+    --local-db \"$HOME/.local/state/mvnxcron/cache.sqlite3\" \\
+    --log-level info --log-format compact \\
+    --log-file \"$HOME/.local/state/mvnxcron/daemon.log\" \\
+    service install \\
+    --bind 127.0.0.1 --port 57321 \\
+    --remote-check-secs 300 --initial-sync-delay-secs 30 --max-parallel 4
+
+  # Install user service with logging disabled (--no-log)
+  mvnxcron --data-dir \"$HOME/.local/state/mvnxcron\" --no-log \\
+    service install --bind 127.0.0.1 --port 57321
+
+  # Install system-wide service for dedicated user 'ubuntu'
+  sudo /home/ubuntu/.local/share/mise/shims/mvnxcron \\
+    --data-dir /home/ubuntu/.local/state/mvnxcron \\
+    service install --system --service-user ubuntu \\
+    --bind 127.0.0.1 --port 57321 \\
+    --remote-check-secs 300 --initial-sync-delay-secs 30 --max-parallel 4";
+
+const SERVICE_LOGS_EXAMPLES: &str = "\
+Examples:
+  mvnxcron service logs -n 200
+  mvnxcron service logs --follow
+  sudo mvnxcron service logs --system -n 100 --follow";
 
 #[derive(clap::Subcommand, Debug)]
 pub enum ServiceAction {
     /// Install (or replace) and enable a systemd service. Linux only.
+    #[command(after_long_help = SERVICE_INSTALL_EXAMPLES)]
     Install {
         #[arg(long, help = "Install a system-wide unit instead of a per-user unit.")]
         system: bool,
@@ -73,27 +332,42 @@ pub enum ServiceAction {
     },
     /// Start the existing systemd service.
     Start {
-        #[arg(long)]
+        #[arg(long, help = "Manage the system-wide unit instead of the user unit.")]
         system: bool,
     },
     /// Stop the existing systemd service.
     Stop {
-        #[arg(long)]
+        #[arg(long, help = "Manage the system-wide unit instead of the user unit.")]
         system: bool,
     },
     /// Restart the existing systemd service.
     Restart {
-        #[arg(long)]
+        #[arg(long, help = "Manage the system-wide unit instead of the user unit.")]
         system: bool,
     },
     /// Show systemd unit state.
     Status {
-        #[arg(long)]
+        #[arg(long, help = "Inspect the system-wide unit instead of the user unit.")]
         system: bool,
+    },
+    /// Show systemd journal logs for mvnxcron.service (Linux only).
+    #[command(after_long_help = SERVICE_LOGS_EXAMPLES)]
+    Logs {
+        #[arg(long, help = "Inspect the system-wide unit instead of the user unit.")]
+        system: bool,
+        #[arg(short, long, help = "Follow log output continuously.")]
+        follow: bool,
+        #[arg(
+            short = 'n',
+            long,
+            default_value_t = 100,
+            help = "Number of recent log lines to show."
+        )]
+        lines: usize,
     },
     /// Disable and remove the unit, keeping configuration and history.
     Remove {
-        #[arg(long)]
+        #[arg(long, help = "Remove the system-wide unit instead of the user unit.")]
         system: bool,
     },
 }
@@ -185,7 +459,13 @@ fn executable(for_user: Option<&str>) -> Result<PathBuf> {
     Ok(std::env::current_exe()?)
 }
 
-pub fn act(action: ServiceAction, paths: &Paths, explicit_dir: bool) -> Result<()> {
+pub fn act(
+    action: ServiceAction,
+    paths: &Paths,
+    explicit_dir: bool,
+    log: &LogArgs,
+    quiet: bool,
+) -> Result<()> {
     if !cfg!(target_os = "linux") {
         bail!("systemd service management is only available on Linux. Run 'mvnxcron run' in a native process manager on this OS.");
     }
@@ -217,6 +497,14 @@ pub fn act(action: ServiceAction, paths: &Paths, explicit_dir: bool) -> Result<(
             if run.port < 10000 {
                 bail!("CMS port must have five digits");
             }
+            if run.remote.is_specified() {
+                if system {
+                    bail!("Do not pass --remote-* with --system (it would write root-owned secrets). Configure remote first as --service-user using 'mvnxcron remote set'.");
+                }
+                if let Some(cfg) = run.remote.resolve()? {
+                    paths.save_secret(&cfg)?;
+                }
+            }
             let exe = executable(if system {
                 service_user.as_deref()
             } else {
@@ -226,6 +514,11 @@ pub fn act(action: ServiceAction, paths: &Paths, explicit_dir: bool) -> Result<(
                 "--data-dir".to_owned(),
                 paths.root.to_string_lossy().to_string(),
             ];
+            if let Some(ref local_db) = paths.local_db_override {
+                args.push("--local-db".to_owned());
+                args.push(local_db.to_string_lossy().to_string());
+            }
+            args.extend(log.as_args());
             args.extend(run.as_args());
             let cmd = std::iter::once(escape_systemd(&exe.to_string_lossy()))
                 .chain(args.iter().map(|v| escape_systemd(v)))
@@ -250,12 +543,14 @@ pub fn act(action: ServiceAction, paths: &Paths, explicit_dir: bool) -> Result<(
             crate::store::write_private(&path, unit.as_bytes())?;
             systemctl(system, &["daemon-reload"])?;
             systemctl(system, &["enable", "--now", "mvnxcron.service"])?;
-            println!(
-                "Installed {} service at {}",
-                if system { "system" } else { "user" },
-                path.display()
-            );
-            println!("Executable selected: {}", exe.display());
+            if !quiet {
+                println!(
+                    "Installed {} service at {}",
+                    if system { "system" } else { "user" },
+                    path.display()
+                );
+                println!("Executable selected: {}", exe.display());
+            }
         }
         ServiceAction::Start { system } => systemctl(system, &["start", "mvnxcron.service"])?,
         ServiceAction::Stop { system } => systemctl(system, &["stop", "mvnxcron.service"])?,
@@ -263,12 +558,36 @@ pub fn act(action: ServiceAction, paths: &Paths, explicit_dir: bool) -> Result<(
         ServiceAction::Status { system } => {
             systemctl(system, &["status", "--no-pager", "mvnxcron.service"])?
         }
-        ServiceAction::Remove { system } => remove_unit(system)?,
+        ServiceAction::Logs {
+            system,
+            follow,
+            lines,
+        } => {
+            let mut cmd = Command::new("journalctl");
+            if !system {
+                cmd.arg("--user");
+            }
+            cmd.args([
+                "-u",
+                "mvnxcron.service",
+                "-n",
+                &lines.to_string(),
+                "--no-pager",
+            ]);
+            if follow {
+                cmd.arg("-f");
+            }
+            let status = cmd.status().context("Could not execute journalctl")?;
+            if !status.success() {
+                bail!("journalctl failed ({status})");
+            }
+        }
+        ServiceAction::Remove { system } => remove_unit(system, quiet)?,
     }
     Ok(())
 }
 
-pub fn remove_unit(system: bool) -> Result<()> {
+pub fn remove_unit(system: bool, quiet: bool) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
@@ -277,7 +596,9 @@ pub fn remove_unit(system: bool) -> Result<()> {
     if file.is_file() {
         fs::remove_file(&file)?;
         systemctl(system, &["daemon-reload"])?;
-        println!("Removed unit {}", file.display());
+        if !quiet {
+            println!("Removed unit {}", file.display());
+        }
     }
     Ok(())
 }

@@ -12,7 +12,7 @@ Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default C
 - **Always-available CLI control:** local, authenticated control endpoint lets `mvnxcron status`, `sync`, `backup`, `restore`, `admin token`, and `admin logout` work while the scheduler runs in another process. A per-data-directory exclusive lock prevents concurrent daemons.
 - **Two-database design:** remote **configuration** is authoritative; local SQLite **execution** and run history are authoritative. Local jobs are available immediately on startup; remote revision checks start after 30 seconds and repeat every 300 seconds. Jobs are downloaded only when their remote revision changes (or a forced sync is requested).
 - **Six remote providers:** PostgreSQL, MySQL, SQLite file, libSQL/Turso, MongoDB, Firebase Realtime Database (REST). Adapter data is stored as one versioned configuration snapshot, protected by compare-and-swap or Firebase ETag.
-- **CMS:** offline-capable embedded assets (no CDN), mobile-responsive Overview / Jobs / Activity / Settings; add, edit, delete, enable/disable, run-now, backup/restore, force sync.
+- **CMS:** offline-capable embedded assets (no CDN), mobile-responsive Overview / Jobs / Activity / Settings; add, edit, delete, enable/disable, run-now, clear/delete execution history, backup/restore, force sync.
 - **Tasks:** shell commands, HTTP API calls, native executable + argument array. Each job has a five-field cron expression, IANA timezone, enabled flag, catch-up policy, attempt timeout, and configurable retries (default **1 retry after the initial attempt**, up to 20 retries).
 - **History:** local SQLite stores run ID, scheduled cycle, trigger, status, number of attempts, timestamps, duration, truncated stdout/stderr or HTTP response, and terminal failures. Config changes do **not** push run history to remote.
 - **Exclusive admin token:** `mvnxcron admin token` creates a new cryptographically random bearer token **in daemon RAM**, revoking the previous one. CMS stores it only in an in-memory JavaScript variable. Logging out or refreshing/reopening the page drops browser access. Restarting the daemon also invalidates the token.
@@ -37,23 +37,62 @@ All help text, error messages, web labels, and source documentation are in Engli
 
 ## 2. Remote configuration (choose ONE provider)
 
-All remote credentials reside in `<data-dir>/remote.secret.json`, created privately (`0600` on Unix; Windows uses the user's profile directory ACL). **Never pass DB passwords in process arguments**. Copy a template, use a text editor to fill the values, and pass JSON to the CLI over stdin:
+All remote credentials reside in `<data-dir>/remote.secret.json`, created privately (`0600` on Unix; Windows uses the user's profile directory ACL). **Never pass DB passwords in process arguments in production**.
+
+You can configure the remote database in **four ways**:
+
+1. **Via stdin JSON (recommended for production):**
+   ```sh
+   mkdir -p "$HOME/.config"
+   umask 077
+   cp examples/remote-sqlite.json "$HOME/.config/mvnxcron-remote.json"
+   chmod 600 "$HOME/.config/mvnxcron-remote.json"
+   ${EDITOR:-vi} "$HOME/.config/mvnxcron-remote.json"
+
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --from-stdin < "$HOME/.config/mvnxcron-remote.json"
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" remote show
+   rm -f "$HOME/.config/mvnxcron-remote.json"
+   ```
+2. **Via private JSON file (`--file`):**
+   ```sh
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --file examples/remote-postgres.json
+   ```
+3. **Via direct CLI flags (convenient for local dev/testing; avoid secrets on shared hosts):**
+   ```sh
+   # SQLite remote file
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --provider sqlite --url "sqlite://$HOME/.local/state/mvnxcron/remote-dev.sqlite3"
+
+   # PostgreSQL
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --provider postgres --url "postgres://DB_USER:DB_PASSWORD@db.example.com:5432/mvnxcron?sslmode=require"
+
+   # MySQL
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --provider mysql --url "mysql://DB_USER:DB_PASSWORD@db.example.com:3306/mvnxcron"
+
+   # libSQL / Turso
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --provider libsql --url "libsql://YOUR_DATABASE.turso.io" --token "REPLACE_WITH_LIBSQL_AUTH_TOKEN"
+
+   # MongoDB
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --provider mongo --url "mongodb+srv://DB_USER:DB_PASSWORD@cluster.example.mongodb.net/?retryWrites=true&w=majority" --database mvnxcron
+
+   # Firebase Realtime Database
+   mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
+     remote set --provider firebase --url "https://YOUR_PROJECT-default-rtdb.asia-southeast1.firebasedatabase.app" \
+     --token "REPLACE_WITH_TOKEN" --namespace mvnxcron
+   ```
+4. **Via environment variables (`MVNXCRON_REMOTE_*`) or inline on `run`:** see [`examples/env.example`](examples/env.example) and `--remote-file` / `--remote-provider` under `mvnxcron run --help`.
+
+Manage saved remote metadata:
 
 ```sh
-# Example: local SQLite as the remote configuration database for development.
-# The remote file MUST be different from cache.sqlite3.
-mkdir -p "$HOME/.config"
-umask 077
-cp examples/remote-sqlite.json "$HOME/.config/mvnxcron-remote.json"
-chmod 600 "$HOME/.config/mvnxcron-remote.json"
-# Edit YOUR username, path, and connection details in the JSON file.
-${EDITOR:-vi} "$HOME/.config/mvnxcron-remote.json"
-
-mvnxcron --data-dir "$HOME/.local/state/mvnxcron" \
-  remote set --from-stdin < "$HOME/.config/mvnxcron-remote.json"
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" remote show
-# Delete the temporary source after importing. Secure wipe on SSDs is not guaranteed.
-rm -f "$HOME/.config/mvnxcron-remote.json"
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" remote clear
 ```
 
 Remote templates under [`examples/`](examples/) for all six providers:
@@ -71,19 +110,48 @@ Remote templates under [`examples/`](examples/) for all six providers:
 
 Remote writes are permitted only from CMS configuration mutation or restore operations. A schema table/collection may be initialized by the database adapter, but ordinary daemon polls do not modify job content or its revision. Every configuration edit changes `revision` and `updated_at_ms` on remote. Polls retrieve only revision metadata and avoid downloading the complete payload if the revision and remote identity match local metadata.
 
-## 3. Start locally, login, and use the CMS
+## 3. Start locally, logging, and CLI control
 
-**Full foreground command (copy, change paths/values, run):**
+**Full foreground command with all paths, database, runtime, and logging flags (copy, change values, run):**
 
 ```sh
 mvnxcron \
   --data-dir "$HOME/.local/state/mvnxcron" \
+  --local-db "$HOME/.local/state/mvnxcron/cache.sqlite3" \
+  --log-level info \
+  --log-format compact \
+  --log-file "$HOME/.local/state/mvnxcron/daemon.log" \
   run \
   --bind 127.0.0.1 \
   --port 57321 \
   --remote-check-secs 300 \
   --initial-sync-delay-secs 30 \
   --max-parallel 4
+```
+
+**Other useful `run` variants:**
+
+```sh
+# Verbose debug logs to stderr without ANSI color
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" --log-level debug --log-format pretty --no-color run
+
+# Cache-only / offline mode (disable periodic background remote polling)
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" run --no-remote-sync
+
+# Save remote config from a file and start in one command
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" run --remote-file examples/remote-sqlite.json
+```
+
+### Turn off CLI / daemon logs
+
+```sh
+# Disable all tracing/CLI logs (--no-log or --log-level off)
+mvnxcron --no-log status
+mvnxcron --log-level off run
+
+# Disable all logs AND suppress non-essential confirmation messages (-q / --quiet)
+mvnxcron --quiet sync
+mvnxcron -q backup --out "$HOME/mvnxcron-jobs.json"
 ```
 
 In a **second terminal**:
@@ -100,16 +168,51 @@ The browser **does not** persist the token to cookies, localStorage, sessionStor
 ### Copyable control commands (while the daemon remains running)
 
 ```sh
-mvnxcron --data-dir "$HOME/.local/state/mvnxcron" status
-mvnxcron --data-dir "$HOME/.local/state/mvnxcron" admin token
-mvnxcron --data-dir "$HOME/.local/state/mvnxcron" admin logout
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" --no-log status
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" --control-port 57321 --control-timeout-secs 15 status
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" --no-log admin token
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" --quiet admin logout
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" sync
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" sync --if-changed
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" backup --out "$HOME/mvnxcron-jobs.json"
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" restore --file "$HOME/mvnxcron-jobs.json"
 mvnxcron --help
 mvnxcron run --help
+mvnxcron remote set --help
 mvnxcron service install --help
+mvnxcron service logs --help
+mvnxcron sync --help
 ```
+
+### Full CLI & Environment Variables Reference
+
+See [`examples/env.example`](examples/env.example) for a copyable environment file.
+
+| Flag | Subcommand | Env var | Default | Purpose |
+|---|---|---|---|---|
+| `--data-dir <DIR>` | Global | `MVNXCRON_DATA_DIR` | `~/.local/state/mvnxcron` | Private state directory (`remote.secret.json`, `control.secret`, `port`, `daemon.lock`). |
+| `--local-db <FILE>` | Global | `MVNXCRON_LOCAL_DB` | `<data-dir>/cache.sqlite3` | Override local SQLite cache & run history database file path. |
+| `--log-level <LEVEL>` | Global | `MVNXCRON_LOG_LEVEL` | `info` (via `RUST_LOG`) | `off`, `error`, `warn`, `info`, `debug`, `trace`. |
+| `--no-log` | Global | `MVNXCRON_NO_LOG` | `false` | Disable all CLI and daemon tracing logs. |
+| `-q`, `--quiet` | Global | `MVNXCRON_QUIET` | `false` | Disable all logs and suppress non-essential CLI confirmation output. |
+| `--log-format <FORMAT>` | Global | `MVNXCRON_LOG_FORMAT` | `compact` | `compact`, `full`, or `pretty`. |
+| `--log-file <FILE>` | Global | `MVNXCRON_LOG_FILE` | stderr | Append logs to `FILE` (`0600` on Unix) instead of stderr. |
+| `--no-color` | Global | `MVNXCRON_NO_COLOR` | `false` | Disable ANSI colors in stderr logs. |
+| `--control-port <PORT>` | Global | `MVNXCRON_CONTROL_PORT` | `<data-dir>/port` | Override loopback daemon port for CLI control commands. |
+| `--control-timeout-secs <SECS>` | Global | `MVNXCRON_CONTROL_TIMEOUT_SECS` | `30` | HTTP timeout for CLI control calls. |
+| `--bind <IP>` | `run` / `service install` | `MVNXCRON_BIND` | `127.0.0.1` | CMS bind IP address. |
+| `--port <PORT>` | `run` / `service install` | `MVNXCRON_PORT` | `57321` | CMS five-digit TCP port (`10000..65535`). |
+| `--remote-check-secs <SECS>` | `run` / `service install` | `MVNXCRON_REMOTE_CHECK_SECS` | `300` | Remote revision poll interval (minimum `30`). |
+| `--initial-sync-delay-secs <SECS>` | `run` / `service install` | `MVNXCRON_INITIAL_SYNC_DELAY_SECS` | `30` | Delay before first remote sync after startup. |
+| `--max-parallel <N>` | `run` / `service install` | `MVNXCRON_MAX_PARALLEL` | `4` | Max concurrent job executions (`1..64`). |
+| `--no-remote-sync` | `run` / `service install` | `MVNXCRON_NO_REMOTE_SYNC` | `false` | Disable background remote polling; rely on cache & manual `sync`. |
+| `--remote-file <FILE>` | `run` / `service install` | `MVNXCRON_REMOTE_FILE` | — | Load & save remote JSON config before starting (not stored in systemd unit). |
+| `--remote-provider <P>` / `--remote-url <U>` / `--remote-token <T>` / `--remote-database <D>` / `--remote-namespace <N>` | `run` / `service install` | `MVNXCRON_REMOTE_*` | `namespace=mvnxcron` | Save inline remote DB config before starting (user units only for `service install`; never written into `ExecStart`). |
+| `--from-stdin` / `--file <FILE>` / `--provider <P>` / `--url <U>` / `--token <T>` / `--database <D>` / `--namespace <N>` | `remote set` | `MVNXCRON_REMOTE_*` | `namespace=mvnxcron` | Save remote DB credentials privately in `<data-dir>/remote.secret.json`. |
+| `--if-changed` | `sync` | — | `false` | Pull from remote only when remote revision or identity changed. |
+| `--system`, `--service-user <USER>` | `service install` | — | user unit | Install system-wide systemd unit (requires explicit `--data-dir` + `--service-user`). |
+| `--system`, `-f`/`--follow`, `-n`/`--lines <N>` | `service logs` | — | `100` lines | Inspect systemd `journalctl` output for `mvnxcron.service`. |
+| `--system`, `--purge`, `--yes` | `uninstall` | — | — | Remove unit and optionally delete all local state. |
 
 **Remote administration from another computer:** leave `--bind 127.0.0.1` and use an SSH tunnel (recommended):
 
@@ -124,7 +227,12 @@ Avoid exposing a plaintext admin interface directly to the internet. If you bind
 ## 4. Install Linux user systemd service (recommended for mise-installed users)
 
 ```sh
-mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service install \
+mvnxcron \
+  --data-dir "$HOME/.local/state/mvnxcron" \
+  --local-db "$HOME/.local/state/mvnxcron/cache.sqlite3" \
+  --log-level info \
+  --log-file "$HOME/.local/state/mvnxcron/daemon.log" \
+  service install \
   --bind 127.0.0.1 \
   --port 57321 \
   --remote-check-secs 300 \
@@ -135,6 +243,8 @@ systemctl --user enable --now mvnxcron.service
 systemctl --user status mvnxcron.service
 journalctl --user -u mvnxcron.service -f
 
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service status
+mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service logs -n 100 --follow
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service restart
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service stop
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service start
@@ -315,7 +425,7 @@ src/store.rs      SQLite execution cache, revision metadata, history, secrets
 src/scheduler.rs  cron matching, missed-run recovery, retries, task execution
 src/model.rs      data model and validation
 web/              embedded CMS HTML / CSS / JavaScript
-examples/         remote connection templates + sample portable backup
+examples/         remote connection templates, env.example + sample portable backup
 scripts/          build / format / test / release packaging
 ```
 

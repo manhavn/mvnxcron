@@ -49,7 +49,8 @@ pub fn router(app: App) -> Router {
         )
         .route("/api/jobs/{id}/toggle", post(toggle_job))
         .route("/api/jobs/{id}/run", post(run_job))
-        .route("/api/runs", get(list_runs))
+        .route("/api/runs", get(list_runs).delete(clear_runs))
+        .route("/api/runs/{id}", axum::routing::delete(delete_run))
         .route("/api/backup", get(backup))
         .route("/api/restore", post(restore))
         .route("/api/sync", post(sync_now))
@@ -332,6 +333,30 @@ async fn list_runs(
             .map_err(ApiError::internal)?,
     ))
 }
+async fn clear_runs(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<RunQuery>,
+) -> ApiResult<Json<Value>> {
+    admin(&headers, &app).await?;
+    let deleted = app
+        .store
+        .clear_runs(q.job.as_deref())
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({"ok": true, "deleted": deleted})))
+}
+async fn delete_run(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    admin(&headers, &app).await?;
+    let deleted = app.store.delete_run(&id).map_err(ApiError::internal)?;
+    if !deleted {
+        return Err(ApiError::bad("Execution record not found or still running"));
+    }
+    Ok(Json(json!({"ok": true})))
+}
 async fn backup(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Manifest>> {
     admin(&headers, &app).await?;
     Ok(Json(app.store.snapshot().map_err(ApiError::internal)?))
@@ -372,19 +397,24 @@ async fn control_restore(
     control(&headers, peer, &app)?;
     apply_restore(&app, incoming).await
 }
-async fn do_sync(app: &App) -> ApiResult<Json<Value>> {
-    let changed = app.sync_once(true).await.map_err(ApiError::internal)?;
+#[derive(Deserialize)]
+struct SyncQuery {
+    force: Option<bool>,
+}
+async fn do_sync(app: &App, force: bool) -> ApiResult<Json<Value>> {
+    let changed = app.sync_once(force).await.map_err(ApiError::internal)?;
     Ok(Json(json!({"ok":true,"changed":changed})))
 }
 async fn sync_now(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     admin(&headers, &app).await?;
-    do_sync(&app).await
+    do_sync(&app, true).await
 }
 async fn control_sync(
     State(app): State<App>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<SyncQuery>,
 ) -> ApiResult<Json<Value>> {
     control(&headers, peer, &app)?;
-    do_sync(&app).await
+    do_sync(&app, q.force.unwrap_or(true)).await
 }

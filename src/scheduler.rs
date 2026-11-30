@@ -36,6 +36,9 @@ pub async fn schedule_loop(app: App) {
             if !job.catch_up && now_ms() - slot > 59_000 {
                 continue;
             }
+            if slot <= app.store.cleared_watermark(&job.id).unwrap_or(0) {
+                continue;
+            }
             if let Err(e) = dispatch(app.clone(), job, slot, "cron").await {
                 tracing::warn!(error=%e, "Dispatch failed");
             }

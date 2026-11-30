@@ -12,6 +12,7 @@ use std::{
 #[derive(Clone)]
 pub struct Paths {
     pub root: PathBuf,
+    pub local_db_override: Option<PathBuf>,
 }
 impl Paths {
     pub fn new(override_path: Option<PathBuf>) -> Result<Self> {
@@ -28,7 +29,14 @@ impl Paths {
             PathBuf::from(std::env::var("HOME").context("HOME not set; use --data-dir")?)
                 .join(".local/state/mvnxcron")
         };
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            local_db_override: None,
+        })
+    }
+    pub fn with_local_db(mut self, local_db: Option<PathBuf>) -> Self {
+        self.local_db_override = local_db;
+        self
     }
     pub fn ensure(&self) -> Result<()> {
         fs::create_dir_all(&self.root)?;
@@ -36,7 +44,9 @@ impl Paths {
         Ok(())
     }
     pub fn local_db(&self) -> PathBuf {
-        self.root.join("cache.sqlite3")
+        self.local_db_override
+            .clone()
+            .unwrap_or_else(|| self.root.join("cache.sqlite3"))
     }
     pub fn secret_file(&self) -> PathBuf {
         self.root.join("remote.secret.json")
@@ -121,11 +131,18 @@ pub struct Store {
 impl Store {
     pub fn open(paths: &Paths) -> Result<Self> {
         paths.ensure()?;
-        let conn = Connection::open(paths.local_db())?;
+        let db_path = paths.local_db();
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() && parent != paths.root {
+                fs::create_dir_all(parent)?;
+                restrict_dir(parent)?;
+            }
+        }
+        let conn = Connection::open(&db_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(paths.local_db(), fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
@@ -272,6 +289,80 @@ impl Store {
             Ok(result)
         }
     }
+    pub fn cleared_watermark(&self, job_id: &str) -> Result<i64> {
+        let global = self
+            .get_meta("runs_cleared_at_ms")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let per_job = self
+            .get_meta(&format!("runs_cleared_at_ms:{job_id}"))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        Ok(global.max(per_job))
+    }
+    pub fn clear_runs(&self, job_id: Option<&str>) -> Result<usize> {
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let deleted = match job_id {
+            Some(id) => {
+                let count = tx.execute(
+                    "DELETE FROM runs WHERE job_id=? AND status != 'running'",
+                    [id],
+                )?;
+                advance_meta_max(&tx, &format!("runs_cleared_at_ms:{id}"), now_ms())?;
+                count
+            }
+            None => {
+                let count = tx.execute("DELETE FROM runs WHERE status != 'running'", [])?;
+                advance_meta_max(&tx, "runs_cleared_at_ms", now_ms())?;
+                count
+            }
+        };
+        tx.commit()?;
+        Ok(deleted)
+    }
+    pub fn delete_run(&self, run_id: &str) -> Result<bool> {
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let row: Option<(String, i64, String, String)> = tx
+            .query_row(
+                "SELECT job_id, slot_ms, trigger, status FROM runs WHERE id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((job_id, slot_ms, trigger, status)) = row else {
+            return Ok(false);
+        };
+        if status == "running" {
+            return Ok(false);
+        }
+        let deleted = tx.execute(
+            "DELETE FROM runs WHERE id=? AND status != 'running'",
+            [run_id],
+        )?;
+        if deleted == 1 && trigger == "cron" {
+            advance_meta_max(&tx, &format!("runs_cleared_at_ms:{job_id}"), slot_ms)?;
+        }
+        tx.commit()?;
+        Ok(deleted == 1)
+    }
+}
+
+fn advance_meta_max(tx: &rusqlite::Transaction<'_>, key: &str, candidate: i64) -> Result<()> {
+    let existing: i64 = tx
+        .query_row("SELECT value FROM meta WHERE key=?", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let next = existing.max(candidate);
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, next.to_string()],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -281,6 +372,7 @@ mod tests {
     fn store_roundtrip() {
         let p = Paths {
             root: std::env::temp_dir().join(format!("mvnxcron-test-{}", uuid::Uuid::new_v4())),
+            local_db_override: None,
         };
         let s = Store::open(&p).unwrap();
         assert_eq!(s.snapshot().unwrap().revision, 0);
@@ -291,6 +383,83 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.snapshot().unwrap().revision, 3);
+        drop(s);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    fn make_test_job(id: &str, name: &str) -> Job {
+        Job {
+            id: id.into(),
+            name: name.into(),
+            cron: "* * * * *".into(),
+            timezone: "UTC".into(),
+            enabled: true,
+            catch_up: false,
+            retries: 1,
+            timeout_secs: 30,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            task: crate::model::Task {
+                kind: crate::model::TaskKind::Shell,
+                script: "echo ok".into(),
+                url: String::new(),
+                method: "GET".into(),
+                headers: serde_json::Map::new(),
+                body: String::new(),
+                program: String::new(),
+                args: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn clear_and_delete_runs_respect_running_and_watermarks() {
+        let p = Paths {
+            root: std::env::temp_dir().join(format!("mvnxcron-runs-test-{}", uuid::Uuid::new_v4())),
+            local_db_override: None,
+        };
+        let s = Store::open(&p).unwrap();
+        let job_a = make_test_job("job-a", "Job A");
+        let job_b = make_test_job("job-b", "Job B");
+
+        let mut r_a1 = s.claim(&job_a, 1_000, "cron").unwrap().unwrap();
+        r_a1.status = "success".into();
+        r_a1.finished_at_ms = Some(1_100);
+        s.finish(&r_a1).unwrap();
+
+        let mut r_a2 = s.claim(&job_a, 2_000, "manual").unwrap().unwrap();
+        r_a2.status = "failed".into();
+        r_a2.finished_at_ms = Some(2_100);
+        s.finish(&r_a2).unwrap();
+
+        let mut r_b1 = s.claim(&job_b, 3_000, "cron").unwrap().unwrap();
+        r_b1.status = "success".into();
+        r_b1.finished_at_ms = Some(3_100);
+        s.finish(&r_b1).unwrap();
+
+        let r_b_running = s.claim(&job_b, 4_000, "cron").unwrap().unwrap();
+
+        // Running entry cannot be deleted individually.
+        assert!(!s.delete_run(&r_b_running.id).unwrap());
+
+        // Finished cron entry can be deleted and advances per-job watermark.
+        assert!(s.delete_run(&r_a1.id).unwrap());
+        assert_eq!(s.cleared_watermark("job-a").unwrap(), 1_000);
+        assert_eq!(s.cleared_watermark("job-b").unwrap(), 0);
+
+        // Clearing by job only deletes finished runs for that job.
+        assert_eq!(s.clear_runs(Some("job-a")).unwrap(), 1);
+        assert_eq!(s.runs(10, Some("job-a")).unwrap().len(), 0);
+        assert_eq!(s.runs(10, Some("job-b")).unwrap().len(), 2);
+        assert!(s.cleared_watermark("job-a").unwrap() >= 1_000);
+
+        // Clearing all deletes remaining finished runs while keeping running ones.
+        assert_eq!(s.clear_runs(None).unwrap(), 1);
+        let remaining = s.runs(10, None).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, r_b_running.id);
+        assert!(s.cleared_watermark("job-b").unwrap() > 0);
+
         drop(s);
         fs::remove_dir_all(&p.root).unwrap();
     }

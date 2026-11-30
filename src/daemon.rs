@@ -156,6 +156,7 @@ pub async fn run(
     interval: u64,
     delay: u64,
     max_parallel: usize,
+    no_remote_sync: bool,
 ) -> Result<()> {
     if port < 10000 {
         bail!("Port must be a five-digit value (10000..65535)");
@@ -202,16 +203,22 @@ pub async fn run(
         .await
         .context("Cannot bind CMS listener (already running?)")?;
     crate::store::write_private(&paths.port_file(), port.to_string().as_bytes())?;
-    let poller = app.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-        loop {
-            if poller.sync_once(false).await.is_err() {
-                tracing::warn!("Remote sync check failed; continuing from local SQLite cache (see CMS status for details)");
+    if !no_remote_sync {
+        let poller = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            loop {
+                if poller.sync_once(false).await.is_err() {
+                    tracing::warn!("Remote sync check failed; continuing from local SQLite cache (see CMS status for details)");
+                }
+                tokio::time::sleep(Duration::from_secs(interval)).await;
             }
-            tokio::time::sleep(Duration::from_secs(interval)).await;
-        }
-    });
+        });
+    } else {
+        tracing::info!(
+            "Background remote sync disabled (--no-remote-sync); serving cached jobs only"
+        );
+    }
     let scheduler_app = app.clone();
     tokio::spawn(async move {
         scheduler::schedule_loop(scheduler_app).await;
@@ -249,6 +256,7 @@ mod tests {
         let paths = Paths {
             root: std::env::temp_dir()
                 .join(format!("mvnxcron-token-test-{}", uuid::Uuid::new_v4())),
+            local_db_override: None,
         };
         let app = App::new(paths.clone(), 2).unwrap();
         let first = app.rotate_token().await;

@@ -118,10 +118,24 @@ function drawJobs() {
 }
 function drawRuns() {
   const target = $('activityList'); target.replaceChildren();
+  $('activityClear').disabled = !runs.some(r => r.status !== 'running');
   if (!runs.length) { target.append(el('div', 'empty', 'Your execution history will appear here.')); return; }
   runs.forEach(run => {
     const row = el('div', 'activity-entry');
-    const head = el('div', 'activity-head'); head.append(el('strong', '', run.job_name), el('span', `badge-status ${classStatus(run.status)}`, run.status)); row.append(head);
+    const head = el('div', 'activity-head');
+    const right = el('div', 'activity-head-right');
+    right.append(el('span', `badge-status ${classStatus(run.status)}`, run.status));
+    if (run.status !== 'running') {
+      right.append(button('Delete', async () => {
+        if (!confirm(`Delete execution entry for "${run.job_name}"?`)) return;
+        try {
+          await request(`/runs/${encodeURIComponent(run.id)}`, { method: 'DELETE' });
+          showToast('Execution entry deleted.');
+          await refreshAll();
+        } catch (error) { showToast(error.message, true); }
+      }, 'action-btn delete'));
+    }
+    head.append(el('strong', '', run.job_name), right); row.append(head);
     row.append(el('div','activity-meta',`${fmt(run.started_at_ms)} · ${run.trigger} · ${run.attempts} attempt(s) · ${run.duration_ms === null ? '—' : `${run.duration_ms}ms`}`));
     row.append(el('pre', 'activity-message', run.message || 'Execution in progress…'));
     target.append(row);
@@ -206,6 +220,19 @@ async function uploadBackup(event) {
   } catch (error) { showToast(error.message,true); }
   finally { event.target.value = ''; }
 }
+async function clearHistory() {
+  if (!confirm('Clear all finished execution history from local SQLite? Active running jobs are kept.')) return;
+  const clearBtn = $('activityClear');
+  clearBtn.disabled = true;
+  try {
+    const res = await request('/runs', { method: 'DELETE' });
+    await refreshAll();
+    showToast(`Cleared ${res.deleted ?? 0} execution history entry(s).`);
+  } catch (error) {
+    showToast(error.message, true);
+    drawRuns();
+  }
+}
 async function logoutRemote() {
   try { await request('/logout',{method:'POST'}); }
   catch (_) { /* Best effort: local token always dropped. */ }
@@ -219,6 +246,7 @@ function bind() {
   document.querySelectorAll('[data-goto]').forEach(b => b.addEventListener('click',() => navigate(b.dataset.goto)));
   ['dashboardAdd','jobsAdd'].forEach(id => $(id).addEventListener('click',() => openEditor()));
   ['refreshButton','activityRefresh'].forEach(id => $(id).addEventListener('click',refreshAll));
+  $('activityClear').addEventListener('click',clearHistory);
   ['dashboardSync','settingsSync'].forEach(id => $(id).addEventListener('click',syncNow));
   ['sidebarLogout','settingsLogout'].forEach(id => $(id).addEventListener('click',logoutRemote));
   $('jobSearch').addEventListener('input',drawJobs);
