@@ -6,7 +6,10 @@ use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use cron_parser::Schedule;
 use std::time::{Duration, Instant};
-use tokio::{process::Command, sync::watch};
+use tokio::{
+    process::Command,
+    sync::{watch, OwnedSemaphorePermit},
+};
 
 const STARTUP_CATCH_UP_DELAY: Duration = Duration::from_secs(30);
 const FIRST_SYNC_SETTLE_DELAY: Duration = Duration::from_secs(10);
@@ -17,6 +20,7 @@ pub async fn schedule_loop(app: App, first_sync_done: Option<watch::Receiver<Opt
     // remote sync. Failed syncs keep recovery paused; --no-remote-sync instead
     // uses only the startup minimum. Each scan uses current SQLite job states.
     let recover_at = Instant::now() + STARTUP_CATCH_UP_DELAY;
+    let mut recovery_announced = false;
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -24,6 +28,10 @@ pub async fn schedule_loop(app: App, first_sync_done: Option<watch::Receiver<Opt
         let now = Utc::now();
         let first_done = first_sync_done.as_ref().map(|rx| *rx.borrow());
         let recover_missed = missed_recovery_ready(recover_at, first_done, Instant::now());
+        if recover_missed && !recovery_announced {
+            tracing::info!("Missed-schedule recovery enabled");
+            recovery_announced = true;
+        }
         let jobs = match app.store.jobs() {
             Ok(x) => x,
             Err(e) => {
@@ -31,6 +39,9 @@ pub async fn schedule_loop(app: App, first_sync_done: Option<watch::Receiver<Opt
                 continue;
             }
         };
+        if jobs.is_empty() {
+            tracing::debug!("Local SQLite currently contains no jobs to schedule");
+        }
         for job in jobs {
             if !job.enabled {
                 continue;
@@ -43,7 +54,14 @@ pub async fn schedule_loop(app: App, first_sync_done: Option<watch::Receiver<Opt
                     continue;
                 }
             };
-            if slot <= app.store.cleared_watermark(&job.id).unwrap_or(0) {
+            let cleared_at = match app.store.cleared_watermark(&job.id) {
+                Ok(value) => value,
+                Err(e) => {
+                    tracing::error!(job = %job.name, error = %e, "Cannot check cron history watermark");
+                    continue;
+                }
+            };
+            if slot <= cleared_at {
                 continue;
             }
             if let Err(e) = dispatch(app.clone(), job, slot, "cron").await {
@@ -147,11 +165,16 @@ fn created_in_slot_cycle(job: &Job, slot_ms: i64, tz: chrono_tz::Tz) -> Result<b
     })
 }
 
-/// Returns Some(run_id) when a run has been accepted, None if already completed or in-flight.
+/// Returns Some(run_id) when a run is accepted immediately. Scheduled jobs
+/// wait in a bounded (one entry per job) queue if parallel capacity is full.
+/// Manual runs return None immediately when the limit has been reached.
 pub async fn dispatch(app: App, job: Job, slot_ms: i64, trigger: &str) -> Result<Option<String>> {
-    // Limit concurrency and do not overlap runs of the same job.
+    let scheduled = trigger == "cron";
+    // Manual requests must respond quickly. Cron dispatches reserve one pending
+    // entry per job and may wait asynchronously for execution capacity.
     let permit = match app.capacity.clone().try_acquire_owned() {
-        Ok(p) => p,
+        Ok(p) => Some(p),
+        Err(_) if scheduled => None,
         Err(_) => return Ok(None),
     };
     {
@@ -160,10 +183,39 @@ pub async fn dispatch(app: App, job: Job, slot_ms: i64, trigger: &str) -> Result
             return Ok(None);
         }
     }
-    // For cron dispatches, atomically recheck that the job still exists and
-    // matches the enabled SQLite version after any concurrent remote sync.
-    // Manual runs retain their existing behavior.
-    let claim = if trigger == "cron" {
+    let Some(permit) = permit else {
+        tracing::info!(job = %job.name, slot_ms, "Cron job queued: parallel execution limit reached");
+        tokio::spawn(async move {
+            // Do not claim the slot before a permit is available. The remote may
+            // disable, delete, or edit the job while it is queued. A fresh SQLite
+            // check after capacity becomes available prevents stale execution.
+            let capacity = app.capacity.clone().acquire_owned().await;
+            match capacity {
+                Ok(permit) => match app.store.claim_current_scheduled(&job, slot_ms) {
+                    Ok(Some(item)) => {
+                        tracing::info!(job = %job.name, slot_ms, "Queued cron job started");
+                        spawn_execution(app, job, item, permit);
+                        return;
+                    }
+                    Ok(None) => {
+                        tracing::debug!(job = %job.name, slot_ms, "Queued cron job no longer eligible or already claimed");
+                    }
+                    Err(e) => {
+                        tracing::error!(job = %job.name, slot_ms, error = %e, "Failed to claim queued cron job");
+                    }
+                },
+                Err(e) => {
+                    tracing::error!(job = %job.name, error = %e, "Cannot acquire cron execution capacity");
+                }
+            }
+            app.inflight.lock().await.remove(&job.id);
+        });
+        return Ok(None);
+    };
+
+    // Recheck in SQLite after the scheduler loaded its job list so a concurrent
+    // sync cannot dispatch a deleted, disabled, or modified job.
+    let claim = if scheduled {
         app.store.claim_current_scheduled(&job, slot_ms)
     } else {
         app.store.claim(&job, slot_ms, trigger)
@@ -180,6 +232,12 @@ pub async fn dispatch(app: App, job: Job, slot_ms: i64, trigger: &str) -> Result
         }
     };
     let id = item.id.clone();
+    tracing::info!(job = %job.name, trigger, slot_ms, run_id = %id, "Job dispatched");
+    spawn_execution(app, job, item, permit);
+    Ok(Some(id))
+}
+
+fn spawn_execution(app: App, job: Job, item: RunRecord, permit: OwnedSemaphorePermit) {
     tokio::spawn(async move {
         let _permit = permit;
         let mut record: RunRecord = item;
@@ -213,11 +271,11 @@ pub async fn dispatch(app: App, job: Job, slot_ms: i64, trigger: &str) -> Result
         record.finished_at_ms = Some(now_ms());
         record.duration_ms = Some(clock.elapsed().as_millis() as i64);
         if let Err(e) = app.store.finish(&record) {
-            tracing::error!(run_id=%record.id, error=%e, "Cannot persist run result");
+            tracing::error!(run_id = %record.id, error = %e, "Cannot persist run result");
         }
+        tracing::info!(job = %job.name, run_id = %record.id, status = %record.status, duration_ms = ?record.duration_ms, "Job finished");
         app.inflight.lock().await.remove(&job.id);
     });
-    Ok(Some(id))
 }
 
 async fn execute(job: &Job) -> Result<String> {
@@ -483,5 +541,76 @@ mod tests {
             latest_due_at(&job, now, false).unwrap(),
             Some(utc_at("2026-11-30T05:00:00Z").timestamp_millis())
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_job_waits_for_busy_parallel_capacity() {
+        let root = std::env::temp_dir().join(format!("mvnxcron-capacity-{}", uuid::Uuid::new_v4()));
+        let app = App::new(crate::store::Paths::new(Some(root.clone())).unwrap(), 1).unwrap();
+        let job = sample_job("* * * * *", "2026-11-01T00:00:00Z", false, "UTC");
+        let mut manifest = crate::model::Manifest::default();
+        manifest.jobs.push(job.clone());
+        app.store.save_manifest(&manifest).unwrap();
+
+        let occupied = app.capacity.clone().acquire_owned().await.unwrap();
+        let slot = utc_at("2026-11-30T05:00:00Z").timestamp_millis();
+        // This slot is reserved in the in-memory queue rather than dropped.
+        assert!(dispatch(app.clone(), job.clone(), slot, "cron")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(app.store.runs(10, None).unwrap().is_empty());
+        assert!(app.inflight.lock().await.contains(&job.id));
+        drop(occupied);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let history = app.store.runs(10, None).unwrap();
+                if history.first().is_some_and(|r| r.status == "success") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("queued cron job should execute after capacity is released");
+        assert_eq!(app.store.runs(10, None).unwrap().len(), 1);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn queued_cron_rechecks_enabled_before_claiming() {
+        let root =
+            std::env::temp_dir().join(format!("mvnxcron-queued-disabled-{}", uuid::Uuid::new_v4()));
+        let app = App::new(crate::store::Paths::new(Some(root.clone())).unwrap(), 1).unwrap();
+        let job = sample_job("* * * * *", "2026-11-01T00:00:00Z", true, "UTC");
+        let mut manifest = crate::model::Manifest::default();
+        manifest.jobs.push(job.clone());
+        app.store.save_manifest(&manifest).unwrap();
+
+        let occupied = app.capacity.clone().acquire_owned().await.unwrap();
+        let slot = utc_at("2026-11-30T05:00:00Z").timestamp_millis();
+        assert!(dispatch(app.clone(), job.clone(), slot, "cron")
+            .await
+            .unwrap()
+            .is_none());
+        manifest.jobs[0].enabled = false;
+        app.store.save_manifest(&manifest).unwrap();
+        drop(occupied);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !app.inflight.lock().await.contains(&job.id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("queued job should exit after it was disabled");
+        assert!(app.store.runs(10, None).unwrap().is_empty());
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

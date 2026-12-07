@@ -203,6 +203,22 @@ pub async fn run(
     fs2::FileExt::try_lock_exclusive(&lock_file)
         .context("Another mvnxcron daemon already holds the data-directory lock")?;
     let app = App::new(paths.clone(), max_parallel)?;
+    let cached_jobs = app.store.jobs()?;
+    tracing::info!(
+        db = %paths.local_db().display(),
+        jobs = cached_jobs.len(),
+        enabled = cached_jobs.iter().filter(|j| j.enabled).count(),
+        catch_up = cached_jobs.iter().filter(|j| j.enabled && j.catch_up).count(),
+        max_parallel,
+        remote_sync_enabled = !no_remote_sync,
+        initial_sync_delay_secs = delay,
+        "Loaded cached cron jobs at daemon startup"
+    );
+    if cached_jobs.is_empty() {
+        tracing::warn!(
+            "No jobs in local SQLite at startup; scheduled execution requires a successful remote sync or manual job creation"
+        );
+    }
     // Binding before writing the port file avoids a stale advertised daemon port.
     let listener = tokio::net::TcpListener::bind(addr)
         .await

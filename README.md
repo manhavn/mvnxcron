@@ -4,7 +4,7 @@
 
 Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default CMS: `http://127.0.0.1:57321`
 
-> **Release status: source distribution, v0.1.0.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
+> **Release status: source distribution, v0.1.1.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
 
 ## Features
 
@@ -297,7 +297,9 @@ For each job, local SQLite has a unique execution record keyed by job ID, schedu
 
 **Default `catch_up=false`:** only execute when the latest scheduled minute is at most 59 seconds old; otherwise wait for the next scheduled cycle. **DST behavior:** local timezone calculations follow the timezone database; skipped or duplicated wall-clock times should be reviewed for business-critical schedules.
 
-**Retry policy:** `retries=1` means **one retry after the first failed attempt**, i.e. two attempts maximum. A job can set `retries=0` for no retries, up to `retries=20`. Retries use small exponential backoff. Once exhausted, the cycle is permanently marked `failed`, not automatically re-run. Job attempts are timed out individually (`timeout_secs`, 1..3600). After an unexpected daemon crash, in-progress entries become `interrupted` and are intentionally **not automatically retried** to avoid accidental duplicate external side effects; an administrator can trigger a new manual run.
+**Retry policy:** `retries=1` means **one retry after the first failed attempt**, i.e. two attempts maximum. A job can set `retries=0` for no retries, up to `retries=20`. Retries use small exponential backoff. Once exhausted, the cycle is permanently marked `failed`, not automatically re-run. Job attempts are timed out individually (`timeout_secs`, 1..3600). If the global `max-parallel` capacity is full, due cron jobs now wait asynchronously in a one-pending-entry-per-job queue instead of silently losing their slot. Once capacity opens, SQLite is checked again: a job deleted, disabled, or changed during the wait is not executed. Manual runs continue to return a conflict if no capacity is available. If a prior execution of the **same** job is still active, its overlapping scheduled slot is not queued (the no-overlap policy remains in place).
+
+After an unexpected daemon crash, in-progress entries become `interrupted` and are intentionally **not automatically retried** to avoid accidental duplicate external side effects; an administrator can trigger a new manual run.
 
 Task types:
 
@@ -355,13 +357,13 @@ The script builds the following eight target triples:
 Successful assets appear in `dist/`, for example:
 
 ```text
-mvnxcron-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-mvnxcron-v0.1.0-aarch64-unknown-linux-musl.tar.gz
-mvnxcron-v0.1.0-x86_64-pc-windows-msvc.zip
-mvnxcron-v0.1.0-aarch64-apple-darwin.tar.gz
+mvnxcron-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
+mvnxcron-v0.1.1-aarch64-unknown-linux-musl.tar.gz
+mvnxcron-v0.1.1-x86_64-pc-windows-msvc.zip
+mvnxcron-v0.1.1-aarch64-apple-darwin.tar.gz
 ```
 
-Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.0` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
+Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.1` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
 
 ### Install the published release through mise
 

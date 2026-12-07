@@ -37,6 +37,17 @@ find_zigbuild() {
 }
 ZIGBUILD_BIN=$(find_zigbuild)
 
+prepare_xwin_clang() {
+  _xwin_cache="${XWIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin}"
+  _mise_shims="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims"
+  if [ -x "$_mise_shims/clang-cl" ]; then
+    mkdir -p "$_xwin_cache"
+    ln -sfn "$_mise_shims/clang-cl" "$_xwin_cache/clang-cl"
+  elif [ -L "$_xwin_cache/clang-cl" ] && [ ! -e "$_xwin_cache/clang-cl" ]; then
+    rm -f "$_xwin_cache/clang-cl"
+  fi
+}
+
 build_target() {
   _target="$1"
   if [ "$_target" = "$HOST" ]; then
@@ -46,6 +57,7 @@ build_target() {
   case "$_target" in
     aarch64-pc-windows-msvc)
       if command -v cargo-xwin >/dev/null 2>&1; then
+        prepare_xwin_clang
         _xwin_dir="${XWIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cargo-xwin}/xwin"
         if [ -d "$_xwin_dir/sdk/include/um" ]; then
           CPPFLAGS_aarch64_pc_windows_msvc="${CPPFLAGS_aarch64_pc_windows_msvc:+$CPPFLAGS_aarch64_pc_windows_msvc }-idirafter $_xwin_dir/sdk/include/um -idirafter $_xwin_dir/sdk/include/shared -idirafter $_xwin_dir/sdk/include/ucrt -idirafter $_xwin_dir/crt/include" \
@@ -58,6 +70,7 @@ build_target() {
       ;;
     *-windows-msvc*)
       if command -v cargo-xwin >/dev/null 2>&1; then
+        prepare_xwin_clang
         cargo xwin build --release --target "$_target"
         return
       fi
