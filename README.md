@@ -4,7 +4,7 @@
 
 Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default CMS: `http://127.0.0.1:57321`
 
-> **Release status: source distribution, v0.1.1.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
+> **Release status: source distribution, v0.1.2.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
 
 ## Features
 
@@ -250,11 +250,13 @@ mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service stop
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" service start
 ```
 
-User systemd units are enabled for the user session. To start them at **OS boot even without logging in**, an administrator must enable lingering:
+User systemd units are enabled for the user session. To keep them running after logout and start them at **OS boot even without logging in**, lingering must be enabled. `mvnxcron service install` automatically checks `loginctl show-user` and attempts `loginctl enable-linger` (or prints a warning with the command below if elevated privileges are required):
 
 ```sh
 sudo loginctl enable-linger "$USER"
 ```
+
+Helper scripts for quick non-interactive setup and teardown of a user service are also provided in [`scripts/xcron-install.sh`](scripts/xcron-install.sh) and [`scripts/xcron-uninstall.sh`](scripts/xcron-uninstall.sh).
 
 A generated unit is at `~/.config/systemd/user/mvnxcron.service`. The `ExecStart` line includes all supplied runtime flags, **never** DB connection data. A mise shim at `~/.local/share/mise/shims/mvnxcron` wins over a normal PATH binary if it exists.
 
@@ -277,6 +279,13 @@ sudo journalctl -u mvnxcron.service -f
 ```
 
 The installer will **refuse a system service without `--service-user` or an explicit `--data-dir`**, and will refuse `--service-user root`. The service account must already have permission to read/write its private data directory and to run the intended shell and app jobs. Do not store secrets in the unit itself.
+
+Helper scripts for quick setup and teardown of a system-wide service are also provided in [`scripts/xcron-install-system.sh`](scripts/xcron-install-system.sh) and [`scripts/xcron-uninstall-system.sh`](scripts/xcron-uninstall-system.sh):
+
+```sh
+sudo ./scripts/xcron-install-system.sh --service-user ubuntu
+sudo ./scripts/xcron-uninstall-system.sh --service-user ubuntu
+```
 
 **macOS and Windows:** `mvnxcron run` and the CMS work as ordinary processes, but `service install` is intentionally Linux/systemd-only in this version. Configure an OS-native service wrapper yourself (launchd or Task Scheduler/service manager). Do not expect `systemctl` on these platforms.
 
@@ -332,11 +341,11 @@ The restore replaces all jobs in the selected destination remote with the backup
 After `cargo test --all-targets` passes, run the release shell script:
 
 ```sh
-sh scripts/build-all.sh --all
+sh scripts/build.sh --all
 # or, for your host platform only:
-sh scripts/build-all.sh --target x86_64-unknown-linux-gnu
+sh scripts/build.sh --target x86_64-unknown-linux-gnu
 # or allow unsupported cross-targets to fail while packaging what can be built:
-sh scripts/build-all.sh --all --skip-unavailable
+sh scripts/build.sh --all --skip-unavailable
 ```
 
 The script builds the following eight target triples:
@@ -357,13 +366,13 @@ The script builds the following eight target triples:
 Successful assets appear in `dist/`, for example:
 
 ```text
-mvnxcron-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
-mvnxcron-v0.1.1-aarch64-unknown-linux-musl.tar.gz
-mvnxcron-v0.1.1-x86_64-pc-windows-msvc.zip
-mvnxcron-v0.1.1-aarch64-apple-darwin.tar.gz
+mvnxcron-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
+mvnxcron-v0.1.2-aarch64-unknown-linux-musl.tar.gz
+mvnxcron-v0.1.2-x86_64-pc-windows-msvc.zip
+mvnxcron-v0.1.2-aarch64-apple-darwin.tar.gz
 ```
 
-Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.1` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
+Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.2` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
 
 ### Install the published release through mise
 

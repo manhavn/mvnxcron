@@ -16,7 +16,7 @@ while [ "$#" -gt 0 ]; do
     --all) shift ;;
     --skip-unavailable) SKIP=1; shift ;;
     --no-tests) TEST=0; shift ;;
-    --help|-h) echo 'Usage: sh scripts/build-all.sh [--all | --target TARGET] [--skip-unavailable] [--no-tests]'; exit 0 ;;
+    --help|-h) echo 'Usage: sh scripts/build.sh [--all | --target TARGET] [--skip-unavailable] [--no-tests]'; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done

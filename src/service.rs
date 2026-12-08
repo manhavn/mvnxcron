@@ -394,6 +394,122 @@ fn systemctl(system: bool, args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Parses `loginctl show-user <user> -p Linger` output into `Some(true|false)` when recognized.
+fn parse_linger_enabled(output: &str) -> Option<bool> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("yes") || trimmed.eq_ignore_ascii_case("linger=yes") {
+            return Some(true);
+        }
+        if trimmed.eq_ignore_ascii_case("no") || trimmed.eq_ignore_ascii_case("linger=no") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn current_username() -> Option<String> {
+    if let Ok(output) = Command::new("id").arg("-un").output() {
+        if output.status.success() {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Ensures systemd lingering is enabled for user units, printing a non-fatal warning on failure.
+fn ensure_user_linger(quiet: bool) {
+    let Some(user) = current_username() else {
+        if !quiet {
+            eprintln!(
+                "Warning: could not determine current user to verify systemd lingering. Verify with: loginctl show-user \"$USER\" -p Linger"
+            );
+        }
+        return;
+    };
+
+    let show = Command::new("loginctl")
+        .args(["show-user", &user, "-p", "Linger"])
+        .output();
+    let parsed = match show {
+        Ok(out) if out.status.success() => {
+            parse_linger_enabled(&String::from_utf8_lossy(&out.stdout))
+        }
+        Ok(out) => {
+            if !quiet {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let detail = if err.is_empty() {
+                    format!("exit {}", out.status)
+                } else {
+                    err
+                };
+                eprintln!(
+                    "Warning: could not check systemd lingering for user '{user}' ({detail}). Verify with: loginctl show-user {user} -p Linger (and enable with: sudo loginctl enable-linger {user})"
+                );
+            }
+            return;
+        }
+        Err(err) => {
+            if !quiet {
+                eprintln!(
+                    "Warning: could not run loginctl to check systemd lingering for user '{user}' ({err}). Verify with: loginctl show-user {user} -p Linger"
+                );
+            }
+            return;
+        }
+    };
+
+    match parsed {
+        Some(true) => {}
+        Some(false) => match Command::new("loginctl")
+            .args(["enable-linger", &user])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                if !quiet {
+                    println!(
+                        "Enabled systemd lingering for user {user} so the service stays running after logout."
+                    );
+                }
+            }
+            Ok(out) => {
+                if !quiet {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    let reason = if err.is_empty() {
+                        format!(" ({})", out.status)
+                    } else {
+                        format!(" ({err})")
+                    };
+                    eprintln!(
+                        "Warning: systemd lingering is disabled for user '{user}'{reason}. Without lingering, mvnxcron.service stops shortly after logout and does not start at boot. Enable it with: sudo loginctl enable-linger {user}"
+                    );
+                }
+            }
+            Err(err) => {
+                if !quiet {
+                    eprintln!(
+                        "Warning: systemd lingering is disabled for user '{user}' ({err}). Without lingering, mvnxcron.service stops shortly after logout and does not start at boot. Enable it with: sudo loginctl enable-linger {user}"
+                    );
+                }
+            }
+        },
+        None => {
+            if !quiet {
+                eprintln!(
+                    "Warning: could not determine systemd lingering state for user '{user}'. Verify with: loginctl show-user {user} -p Linger (and enable with: sudo loginctl enable-linger {user})"
+                );
+            }
+        }
+    }
+}
 fn escape_systemd(s: &str) -> String {
     // systemd unit quoting, not shell quoting. Always wrap one process argument.
     format!(
@@ -551,6 +667,9 @@ pub fn act(
                 );
                 println!("Executable selected: {}", exe.display());
             }
+            if !system {
+                ensure_user_linger(quiet);
+            }
         }
         ServiceAction::Start { system } => systemctl(system, &["start", "mvnxcron.service"])?,
         ServiceAction::Stop { system } => systemctl(system, &["stop", "mvnxcron.service"])?,
@@ -624,4 +743,19 @@ pub fn confirm_safe_root(root: &Path) -> Result<()> {
         bail!("Refusing purge unless the data directory ends in 'mvnxcron'");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_linger_enabled;
+
+    #[test]
+    fn parse_linger_enabled_recognizes_loginctl_output() {
+        assert_eq!(parse_linger_enabled("Linger=yes\n"), Some(true));
+        assert_eq!(parse_linger_enabled("Linger=no\n"), Some(false));
+        assert_eq!(parse_linger_enabled("yes"), Some(true));
+        assert_eq!(parse_linger_enabled("NO"), Some(false));
+        assert_eq!(parse_linger_enabled(""), None);
+        assert_eq!(parse_linger_enabled("State=active\n"), None);
+    }
 }

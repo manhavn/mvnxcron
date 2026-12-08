@@ -11,6 +11,15 @@ For a **user unit**:
 systemctl --user status mvnxcron.service --no-pager
 systemctl --user cat mvnxcron.service
 journalctl --user -u mvnxcron.service -n 200 --no-pager
+loginctl show-user "$USER" -p Linger
+```
+
+If `loginctl show-user "$USER" -p Linger` prints `Linger=no`, `systemd --user`
+stops `mvnxcron.service` shortly after the last SSH/login session disconnects
+(and restarts it when you log back in to inspect). Fix with:
+
+```sh
+sudo loginctl enable-linger "$USER"
 ```
 
 For a **system unit** use `sudo systemctl` and `sudo journalctl` (without
