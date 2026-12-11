@@ -256,7 +256,12 @@ User systemd units are enabled for the user session. To keep them running after 
 sudo loginctl enable-linger "$USER"
 ```
 
-Helper scripts for quick non-interactive setup and teardown of a user service are also provided in [`scripts/xcron-install.sh`](scripts/xcron-install.sh) and [`scripts/xcron-uninstall.sh`](scripts/xcron-uninstall.sh).
+Helper scripts for quick non-interactive setup and teardown of a user service are also provided in [`scripts/xcron-install.sh`](scripts/xcron-install.sh) and [`scripts/xcron-uninstall.sh`](scripts/xcron-uninstall.sh). Both `xcron-install.sh` and `xcron-install-system.sh` support `--remote-file <FILE>`, all remote providers via `MVNXCRON_REMOTE_PROVIDER` / `MVNXCRON_REMOTE_URL` / `MVNXCRON_REMOTE_TOKEN` / `MVNXCRON_REMOTE_DATABASE` (required for `mongo`, including Firestore MongoDB compatibility) / `MVNXCRON_REMOTE_NAMESPACE`, and offline mode (`MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true`).
+
+```sh
+./scripts/xcron-install.sh --remote-file examples/remote-mongo.json
+MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true ./scripts/xcron-install.sh
+```
 
 A generated unit is at `~/.config/systemd/user/mvnxcron.service`. The `ExecStart` line includes all supplied runtime flags, **never** DB connection data. A mise shim at `~/.local/share/mise/shims/mvnxcron` wins over a normal PATH binary if it exists.
 
@@ -284,6 +289,8 @@ Helper scripts for quick setup and teardown of a system-wide service are also pr
 
 ```sh
 sudo ./scripts/xcron-install-system.sh --service-user ubuntu
+sudo ./scripts/xcron-install-system.sh --service-user ubuntu --remote-file examples/remote-mongo.json
+MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true sudo --preserve-env=MVNXCRON_REMOTE_PROVIDER,MVNXCRON_NO_REMOTE_SYNC ./scripts/xcron-install-system.sh --service-user ubuntu
 sudo ./scripts/xcron-uninstall-system.sh --service-user ubuntu
 ```
 
