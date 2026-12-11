@@ -365,6 +365,7 @@ mod tests {
         let j = Job {
             id: "x".into(),
             name: "A".into(),
+            group: String::new(),
             cron: "25 99 * * *".into(),
             timezone: "UTC".into(),
             enabled: true,
@@ -397,6 +398,7 @@ mod tests {
         Job {
             id: "test".into(),
             name: "Test".into(),
+            group: String::new(),
             cron: cron.into(),
             timezone: timezone.into(),
             enabled: true,

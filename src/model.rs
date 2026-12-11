@@ -43,6 +43,8 @@ fn default_method() -> String {
 pub struct Job {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// Standard five-field cron expression: minute hour day-of-month month day-of-week.
     pub cron: String,
     #[serde(default = "default_tz")]
@@ -78,6 +80,12 @@ impl Job {
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() || self.name.len() > 160 {
             bail!("Job name must be 1..160 characters");
+        }
+        if self.group.len() > 120 {
+            bail!("Job group must be at most 120 characters");
+        }
+        if self.group.chars().any(|c| c.is_control()) {
+            bail!("Job group cannot contain control characters");
         }
         let _: Schedule = self
             .cron
@@ -119,6 +127,7 @@ impl Job {
         self.id = existing
             .map(|e| e.id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.group = self.group.trim().to_string();
         self.created_at_ms = existing.map(|e| e.created_at_ms).unwrap_or_else(now_ms);
         self.updated_at_ms = now_ms();
         self.validate()?;
@@ -256,4 +265,76 @@ pub struct RunRecord {
     pub finished_at_ms: Option<i64>,
     pub duration_ms: Option<i64>,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_job_json_without_group_roundtrips_without_group_key() {
+        let raw = r#"{
+            "id": "job-1",
+            "name": "Legacy job",
+            "cron": "0 5 * * *",
+            "timezone": "UTC",
+            "enabled": true,
+            "catch_up": false,
+            "retries": 1,
+            "timeout_secs": 60,
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "task": {
+                "kind": "shell",
+                "script": "echo ok"
+            }
+        }"#;
+        let job: Job = serde_json::from_str(raw).unwrap();
+        assert!(job.group.is_empty());
+        assert!(job.validate().is_ok());
+        let serialized = serde_json::to_value(&job).unwrap();
+        assert!(serialized.get("group").is_none());
+    }
+
+    #[test]
+    fn job_group_trims_and_validates() {
+        let base = Job {
+            id: "job-1".into(),
+            name: "Grouped job".into(),
+            group: "  Backups  ".into(),
+            cron: "0 5 * * *".into(),
+            timezone: "UTC".into(),
+            enabled: true,
+            catch_up: false,
+            retries: 1,
+            timeout_secs: 60,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            task: Task {
+                kind: TaskKind::Shell,
+                script: "echo ok".into(),
+                url: String::new(),
+                method: "GET".into(),
+                headers: serde_json::Map::new(),
+                body: String::new(),
+                program: String::new(),
+                args: vec![],
+            },
+        };
+        let prepared = base.clone().prepared(None).unwrap();
+        assert_eq!(prepared.group, "Backups");
+        let serialized = serde_json::to_value(&prepared).unwrap();
+        assert_eq!(
+            serialized.get("group").and_then(|v| v.as_str()),
+            Some("Backups")
+        );
+
+        let mut too_long = prepared.clone();
+        too_long.group = "a".repeat(121);
+        assert!(too_long.validate().is_err());
+
+        let mut control_char = prepared;
+        control_char.group = "Backups\nProd".into();
+        assert!(control_char.validate().is_err());
+    }
 }

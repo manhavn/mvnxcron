@@ -5,6 +5,11 @@ let jobs = [];
 let runs = [];
 let serviceStatus = null;
 let activeTab = 'dashboard';
+let jobViewMode = 'folders';
+let jobSortBy = 'name-asc';
+const collapsedGroups = new Set();
+let renderedFolderKeys = [];
+let draggingJobId = null;
 let toastTimer = null;
 const $ = id => document.getElementById(id);
 const fmt = timestamp => timestamp ? new Date(timestamp).toLocaleString() : 'Never';
@@ -24,6 +29,9 @@ function showToast(message, error = false) {
 function logoutLocal() {
   adminToken = null;
   jobs = []; runs = []; serviceStatus = null;
+  collapsedGroups.clear();
+  renderedFolderKeys = [];
+  draggingJobId = null;
   $('appShell').classList.add('hidden');
   $('authScreen').classList.remove('hidden');
   $('loginToken').value = '';
@@ -89,31 +97,222 @@ function drawDashboard() {
   if (!runs.length) $('recentRuns').append(el('div', 'empty', 'No executions yet. Add a job to get started.'));
   else runs.slice(0, 6).forEach(r => $('recentRuns').append(runRow(r)));
 }
+function jobGroup(job) {
+  return (job?.group || '').trim();
+}
+function existingGroups() {
+  const seen = new Set();
+  jobs.forEach(j => {
+    const g = jobGroup(j);
+    if (g) seen.add(g);
+  });
+  return Array.from(seen).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
+}
+function compareName(a, b) {
+  return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base', numeric: true });
+}
+function compareJobs(a, b) {
+  switch (jobSortBy) {
+    case 'name-desc':
+      return compareName(b, a);
+    case 'status':
+      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+      return compareName(a, b);
+    case 'updated': {
+      const diff = (b.updated_at_ms || 0) - (a.updated_at_ms || 0);
+      return diff !== 0 ? diff : compareName(a, b);
+    }
+    case 'cron': {
+      const cmp = (a.cron || '').localeCompare(b.cron || '');
+      return cmp !== 0 ? cmp : compareName(a, b);
+    }
+    case 'kind': {
+      const cmp = (a.task?.kind || '').localeCompare(b.task?.kind || '');
+      return cmp !== 0 ? cmp : compareName(a, b);
+    }
+    case 'name-asc':
+    default:
+      return compareName(a, b);
+  }
+}
+function folderIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'folder-svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M3 6a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z');
+  svg.append(path);
+  return svg;
+}
+async function moveJobToGroup(job, targetGroup) {
+  if (!job || jobGroup(job) === targetGroup) return;
+  try {
+    await request(`/jobs/${encodeURIComponent(job.id)}`, { method: 'PUT', body: { ...job, group: targetGroup } });
+    await refreshAll();
+    showToast(targetGroup ? `Moved "${job.name}" to "${targetGroup}".` : `Removed "${job.name}" from folder.`);
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+function buildJobRow(job, { showGroupBadge = false, draggable = false } = {}) {
+  const row = el('div', draggable ? 'job-row draggable' : 'job-row');
+  if (draggable) {
+    row.draggable = true;
+    row.addEventListener('dragstart', e => {
+      if (e.target.closest('button, input, select, textarea')) {
+        e.preventDefault();
+        return;
+      }
+      draggingJobId = job.id;
+      if (e.dataTransfer) {
+        e.dataTransfer.setData('text/plain', job.id);
+        e.dataTransfer.effectAllowed = 'move';
+      }
+      row.classList.add('dragging');
+    });
+    row.addEventListener('dragend', () => {
+      draggingJobId = null;
+      row.classList.remove('dragging');
+      document.querySelectorAll('.job-folder.drag-over').forEach(node => node.classList.remove('drag-over'));
+    });
+  }
+  row.append(el('div', 'job-icon', job.task.kind === 'http' ? '◎' : job.task.kind === 'exec' ? '▣' : '⌘'));
+  const desc = el('div', 'job-name');
+  const group = jobGroup(job);
+  if (showGroupBadge && group) {
+    const titleLine = el('div', 'job-title-line');
+    titleLine.append(el('strong', '', job.name), el('span', 'job-group-badge', group));
+    desc.append(titleLine);
+  } else {
+    desc.append(el('strong', '', job.name));
+  }
+  desc.append(el('small', '', `${job.task.kind.toUpperCase()} · ${job.catch_up ? 'Catch-up on' : 'Catch-up off'} · ${job.retries} retries`));
+  row.append(desc);
+  const cron = el('div', 'job-cron'); cron.append(el('code', '', job.cron), el('small', '', job.timezone)); row.append(cron);
+  const toggle = el('input', 'toggle'); toggle.type = 'checkbox'; toggle.checked = job.enabled; toggle.setAttribute('aria-label', `Enable ${job.name}`);
+  toggle.addEventListener('change', async () => {
+    try { await request(`/jobs/${encodeURIComponent(job.id)}/toggle`, {method:'POST', body:{enabled:toggle.checked}}); await refreshAll(); showToast('Job updated.'); }
+    catch (error) { toggle.checked = !toggle.checked; showToast(error.message, true); }
+  }); row.append(toggle);
+  const actions = el('div', 'job-actions');
+  actions.append(button('Run now', async () => { try { await request(`/jobs/${encodeURIComponent(job.id)}/run`,{method:'POST'}); showToast('Manual run queued.'); setTimeout(refreshAll, 1400); } catch (error) { showToast(error.message, true); } }));
+  actions.append(button('Edit', () => openEditor(job)));
+  actions.append(button('Delete', async () => {
+    if (!confirm(`Delete "${job.name}"? Execution history is retained locally.`)) return;
+    try { await request(`/jobs/${encodeURIComponent(job.id)}`,{method:'DELETE'}); showToast('Job deleted.'); await refreshAll(); }
+    catch (error) { showToast(error.message, true); }
+  }, 'action-btn delete'));
+  row.append(actions);
+  return row;
+}
 function drawJobs() {
   const query = $('jobSearch').value.trim().toLowerCase();
   const target = $('jobList'); target.replaceChildren();
-  const filtered = jobs.filter(job => (`${job.name} ${job.cron} ${job.task.kind}`).toLowerCase().includes(query));
-  $('jobSubtitle').textContent = `${jobs.length} configured · ${jobs.filter(j => j.enabled).length} active`;
-  if (!filtered.length) { target.append(el('div', 'empty', query ? 'No matching jobs.' : 'No jobs yet. Create your first automation.')); return; }
+  const filtered = jobs.filter(job => (`${job.name} ${jobGroup(job)} ${job.cron} ${job.task.kind}`).toLowerCase().includes(query));
+  const groups = existingGroups();
+  const groupText = groups.length > 0 ? ` · ${groups.length} ${groups.length === 1 ? 'group' : 'groups'}` : '';
+  $('jobSubtitle').textContent = `${jobs.length} configured · ${jobs.filter(j => j.enabled).length} active${groupText}`;
+  $('viewFolders').classList.toggle('active', jobViewMode === 'folders');
+  $('viewFolders').setAttribute('aria-pressed', String(jobViewMode === 'folders'));
+  $('viewList').classList.toggle('active', jobViewMode === 'list');
+  $('viewList').setAttribute('aria-pressed', String(jobViewMode === 'list'));
+  const toggleAllBtn = $('toggleAllFolders');
+  const hasAnyGroup = filtered.some(j => jobGroup(j).length > 0);
+  const useFolders = jobViewMode === 'folders' && hasAnyGroup;
+  if (!filtered.length) {
+    renderedFolderKeys = [];
+    toggleAllBtn.classList.add('hidden');
+    target.append(el('div', 'empty', query ? 'No matching jobs.' : 'No jobs yet. Create your first automation.'));
+    return;
+  }
+  if (!useFolders) {
+    renderedFolderKeys = [];
+    toggleAllBtn.classList.add('hidden');
+    filtered.slice().sort(compareJobs).forEach(job => {
+      target.append(buildJobRow(job, { showGroupBadge: true, draggable: false }));
+    });
+    return;
+  }
+  const grouped = new Map();
   filtered.forEach(job => {
-    const row = el('div', 'job-row');
-    row.append(el('div', 'job-icon', job.task.kind === 'http' ? '◎' : job.task.kind === 'exec' ? '▣' : '⌘'));
-    const desc = el('div', 'job-name'); desc.append(el('strong', '', job.name), el('small', '', `${job.task.kind.toUpperCase()} · ${job.catch_up ? 'Catch-up on' : 'Catch-up off'} · ${job.retries} retries`)); row.append(desc);
-    const cron = el('div', 'job-cron'); cron.append(el('code', '', job.cron), el('small', '', job.timezone)); row.append(cron);
-    const toggle = el('input', 'toggle'); toggle.type = 'checkbox'; toggle.checked = job.enabled; toggle.setAttribute('aria-label', `Enable ${job.name}`);
-    toggle.addEventListener('change', async () => {
-      try { await request(`/jobs/${encodeURIComponent(job.id)}/toggle`, {method:'POST', body:{enabled:toggle.checked}}); await refreshAll(); showToast('Job updated.'); }
-      catch (error) { toggle.checked = !toggle.checked; showToast(error.message, true); }
-    }); row.append(toggle);
-    const actions = el('div', 'job-actions');
-    actions.append(button('Run now', async () => { try { await request(`/jobs/${encodeURIComponent(job.id)}/run`,{method:'POST'}); showToast('Manual run queued.'); setTimeout(refreshAll, 1400); } catch (error) { showToast(error.message, true); } }));
-    actions.append(button('Edit', () => openEditor(job)));
-    actions.append(button('Delete', async () => {
-      if (!confirm(`Delete "${job.name}"? Execution history is retained locally.`)) return;
-      try { await request(`/jobs/${encodeURIComponent(job.id)}`,{method:'DELETE'}); showToast('Job deleted.'); await refreshAll(); }
-      catch (error) { showToast(error.message, true); }
-    }, 'action-btn delete'));
-    row.append(actions); target.append(row);
+    const key = jobGroup(job);
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(job);
+  });
+  const namedKeys = Array.from(grouped.keys())
+    .filter(k => k !== '')
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
+  if (jobSortBy === 'name-desc') namedKeys.reverse();
+  const orderedKeys = grouped.has('') ? [...namedKeys, ''] : namedKeys;
+  renderedFolderKeys = orderedKeys;
+  if (query) {
+    toggleAllBtn.classList.add('hidden');
+  } else {
+    toggleAllBtn.classList.remove('hidden');
+    const allCollapsed = orderedKeys.every(k => collapsedGroups.has(k));
+    toggleAllBtn.textContent = allCollapsed ? 'Expand all' : 'Collapse all';
+  }
+  orderedKeys.forEach(groupKey => {
+    const groupJobs = grouped.get(groupKey).slice().sort(compareJobs);
+    const isUngrouped = groupKey === '';
+    const isCollapsed = !query && collapsedGroups.has(groupKey);
+    const folder = el('section', 'job-folder');
+    if (isUngrouped) folder.classList.add('ungrouped');
+    if (isCollapsed) folder.classList.add('collapsed');
+    folder.addEventListener('dragover', e => {
+      const id = draggingJobId || e.dataTransfer?.getData('text/plain');
+      const draggedJob = jobs.find(j => j.id === id);
+      if (!draggedJob || jobGroup(draggedJob) === groupKey) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      folder.classList.add('drag-over');
+    });
+    folder.addEventListener('dragleave', e => {
+      if (!e.relatedTarget || !folder.contains(e.relatedTarget)) {
+        folder.classList.remove('drag-over');
+      }
+    });
+    folder.addEventListener('drop', async e => {
+      folder.classList.remove('drag-over');
+      const id = draggingJobId || e.dataTransfer?.getData('text/plain');
+      const draggedJob = jobs.find(j => j.id === id);
+      if (!draggedJob || jobGroup(draggedJob) === groupKey) return;
+      e.preventDefault();
+      await moveJobToGroup(draggedJob, groupKey);
+    });
+    const header = el('div', 'folder-header');
+    const toggleBtn = el('button', 'folder-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
+    const activeCount = groupJobs.filter(j => j.enabled).length;
+    toggleBtn.append(
+      el('span', 'folder-chevron', isCollapsed ? '▸' : '▾'),
+      folderIcon(),
+      el('span', 'folder-name', isUngrouped ? 'Ungrouped' : groupKey),
+      el('span', 'folder-meta', `${groupJobs.length} ${groupJobs.length === 1 ? 'job' : 'jobs'} · ${activeCount} active`)
+    );
+    toggleBtn.addEventListener('click', () => {
+      if (collapsedGroups.has(groupKey)) collapsedGroups.delete(groupKey);
+      else collapsedGroups.add(groupKey);
+      drawJobs();
+    });
+    header.append(toggleBtn);
+    if (!isUngrouped) {
+      const folderActions = el('div', 'folder-actions');
+      folderActions.append(button('＋ Add', () => openEditor(null, groupKey), 'action-btn folder-add'));
+      header.append(folderActions);
+    }
+    folder.append(header);
+    if (!isCollapsed) {
+      const body = el('div', 'folder-body');
+      groupJobs.forEach(job => {
+        body.append(buildJobRow(job, { showGroupBadge: false, draggable: true }));
+      });
+      folder.append(body);
+    }
+    target.append(folder);
   });
 }
 function drawRuns() {
@@ -149,11 +348,19 @@ function navigate(tab) {
   $('topbarSection').textContent = ({dashboard:'Overview',jobs:'Jobs',activity:'Activity',settings:'Settings'})[tab];
   if (tab === 'activity') refreshAll();
 }
-function openEditor(job = null) {
+function openEditor(job = null, defaultGroup = '') {
   $('editorTitle').textContent = job ? 'Edit automation' : 'New automation';
   $('jobForm').reset();
+  const suggestions = $('groupSuggestions');
+  suggestions.replaceChildren();
+  existingGroups().forEach(group => {
+    const opt = document.createElement('option');
+    opt.value = group;
+    suggestions.append(opt);
+  });
   $('editId').value = job?.id || '';
   $('editName').value = job?.name || '';
+  $('editGroup').value = job ? jobGroup(job) : defaultGroup;
   $('editCron').value = job?.cron || '0 5 * * *';
   $('editTimezone').value = job?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   $('editRetries').value = job?.retries ?? 1;
@@ -186,7 +393,7 @@ async function saveEditor(event) {
     if (kind === 'http') { headers = JSON.parse($('editHeaders').value || '{}'); if (!headers || Array.isArray(headers) || typeof headers !== 'object') throw new Error('Headers must be a JSON object.'); }
     if (kind === 'exec') { args = JSON.parse($('editArgs').value || '[]'); if (!Array.isArray(args) || args.some(x => typeof x !== 'string')) throw new Error('Arguments must be a JSON array of strings.'); }
     const payload = {
-      id:$('editId').value || '', name:$('editName').value.trim(), cron:$('editCron').value.trim(), timezone:$('editTimezone').value.trim(),
+      id:$('editId').value || '', name:$('editName').value.trim(), group:$('editGroup').value.trim(), cron:$('editCron').value.trim(), timezone:$('editTimezone').value.trim(),
       enabled:$('editEnabled').checked, catch_up:$('editCatchUp').checked, retries:Number($('editRetries').value),
       timeout_secs:Number($('editTimeout').value), created_at_ms:0, updated_at_ms:0,
       task:{kind,script:$('editScript').value,url:$('editUrl').value,method:$('editMethod').value,headers,body:$('editBody').value,program:$('editProgram').value,args}
@@ -250,6 +457,16 @@ function bind() {
   ['dashboardSync','settingsSync'].forEach(id => $(id).addEventListener('click',syncNow));
   ['sidebarLogout','settingsLogout'].forEach(id => $(id).addEventListener('click',logoutRemote));
   $('jobSearch').addEventListener('input',drawJobs);
+  $('jobSort').addEventListener('change',e => { jobSortBy = e.target.value; drawJobs(); });
+  $('viewFolders').addEventListener('click',() => { jobViewMode = 'folders'; drawJobs(); });
+  $('viewList').addEventListener('click',() => { jobViewMode = 'list'; drawJobs(); });
+  $('toggleAllFolders').addEventListener('click',() => {
+    if (!renderedFolderKeys.length) return;
+    const allCollapsed = renderedFolderKeys.every(k => collapsedGroups.has(k));
+    if (allCollapsed) renderedFolderKeys.forEach(k => collapsedGroups.delete(k));
+    else renderedFolderKeys.forEach(k => collapsedGroups.add(k));
+    drawJobs();
+  });
   $('closeEditor').addEventListener('click',closeEditor);
   $('cancelEditor').addEventListener('click',closeEditor);
   $('editorBackdrop').addEventListener('click',e => { if (e.target === $('editorBackdrop')) closeEditor(); });

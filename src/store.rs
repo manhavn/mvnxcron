@@ -422,6 +422,7 @@ mod tests {
         Job {
             id: id.into(),
             name: name.into(),
+            group: String::new(),
             cron: "* * * * *".into(),
             timezone: "UTC".into(),
             enabled: true,

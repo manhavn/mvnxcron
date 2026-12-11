@@ -4,7 +4,7 @@
 
 Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default CMS: `http://127.0.0.1:57321`
 
-> **Release status: source distribution, v0.1.2.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
+> **Release status: source distribution, v0.1.3.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
 
 ## Features
 
@@ -373,13 +373,13 @@ The script builds the following eight target triples:
 Successful assets appear in `dist/`, for example:
 
 ```text
-mvnxcron-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
-mvnxcron-v0.1.2-aarch64-unknown-linux-musl.tar.gz
-mvnxcron-v0.1.2-x86_64-pc-windows-msvc.zip
-mvnxcron-v0.1.2-aarch64-apple-darwin.tar.gz
+mvnxcron-v0.1.3-x86_64-unknown-linux-gnu.tar.gz
+mvnxcron-v0.1.3-aarch64-unknown-linux-musl.tar.gz
+mvnxcron-v0.1.3-x86_64-pc-windows-msvc.zip
+mvnxcron-v0.1.3-aarch64-apple-darwin.tar.gz
 ```
 
-Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.2` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
+Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.3` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
 
 ### Install the published release through mise
 
