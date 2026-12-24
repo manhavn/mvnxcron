@@ -9,7 +9,7 @@ REMOTE_FILE_ARG=""
 
 usage() {
   cat <<'EOF'
-Usage: xcron-install.sh [--data-dir DIR] [--remote-file FILE]
+Usage: xcron-gnu-install.sh [--data-dir DIR] [--remote-file FILE]
 
 Configure remote state, install, and start mvnxcron as a per-user systemd service
 (~/.config/systemd/user/mvnxcron.service).
@@ -130,10 +130,10 @@ echo "Done [1]"
 #
 # 8) JSON config file (recommended for keeping secrets out of process arguments):
 #    mvnxcron --data-dir "$DATA_DIR" remote set --from-stdin < examples/remote-mongo.json
-#    # or pass: ./scripts/xcron-install.sh --remote-file examples/remote-mongo.json
+#    # or pass: ./scripts/xcron-gnu-install.sh --remote-file examples/remote-mongo.json
 #
 # 9) Offline / local-cache only (skip remote setup and disable background sync):
-#    MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true ./scripts/xcron-install.sh
+#    MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true ./scripts/xcron-gnu-install.sh
 # ---------------------------------------------------------------------------
 
 if [ -n "$REMOTE_FILE" ]; then

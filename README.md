@@ -261,7 +261,7 @@ rc-status -U
 /usr/local/bin/mvnxcron --data-dir /var/lib/mvnxcron service install --system --service-user runner
 ```
 
-The Alpine helpers `scripts/xcron-alpine-install.sh` and `scripts/xcron-alpine-install-system.sh` additionally configure a SQLite remote by default. Run the system install and uninstall scripts as root; both install Bash automatically with `apk add --no-cache bash` if missing. The system installer can provision the `mvnxcron` account and copy the executable. User scripts need only `/bin/sh`. Use the matching `xcron-alpine-uninstall.sh` or `xcron-alpine-uninstall-system.sh` to remove a helper installation. Stop an older `nohup` installation with the user uninstall helper before migrating, without `--purge`.
+The Alpine helpers `scripts/xcron-alpine-install.sh` and `scripts/xcron-alpine-install-system.sh` additionally configure a SQLite remote by default. Run the system install and uninstall scripts as root; both install Bash automatically with `apk add --no-cache bash` if missing. The system installer can provision the `mvnxcron` account and copy the executable. User scripts need only `/bin/sh`. Use the matching `xcron-alpine-uninstall.sh` or `xcron-alpine-uninstall-system.sh` to remove a helper installation. When jobs must run as root (for example scripts and backups under `/root`), `scripts/xcron-alpine-install-root.sh` installs a supervised OpenRC service that runs as root from root's private `~/.local/state/mvnxcron`, and `scripts/xcron-alpine-uninstall-root.sh` removes it. Stop an older `nohup` installation with the user uninstall helper before migrating, without `--purge`.
 
 ### macOS (launchd)
 
@@ -305,6 +305,10 @@ Like Alpine, the **system install scripts create the local `mvnxcron` account on
 # macOS: boot, create or reuse mvnxcron
 sudo ./scripts/xcron-macos-install-system.sh
 sudo ./scripts/xcron-macos-uninstall-system.sh
+
+# macOS: boot, run jobs as root from root's state directory
+sudo ./scripts/xcron-macos-install-root.sh
+sudo ./scripts/xcron-macos-uninstall-root.sh
 ```
 
 ```powershell
@@ -315,11 +319,16 @@ sudo ./scripts/xcron-macos-uninstall-system.sh
 # Windows: boot, elevated 64-bit PowerShell
 .\scripts\xcron-windows-install-system.ps1
 .\scripts\xcron-windows-uninstall-system.ps1
+
+# Windows: boot as SYSTEM, elevated 64-bit PowerShell
+.\scripts\xcron-windows-install-root.ps1
+.\scripts\xcron-windows-uninstall-root.ps1
 ```
 
+- The `*-root` helpers create no OS account. They run a root LaunchDaemon without `UserName` on macOS (default state `/var/root/.local/state/mvnxcron`) and the `mvnxcron-root` boot task as **SYSTEM** on Windows (default state `%ProgramData%\mvnxcron-root`). Use them when jobs require root or system privileges.
 - `--data-dir` / `-DataDir` selects a dedicated absolute path. User mode uses the normal CLI default. System mode defaults to `/Library/Application Support/mvnxcron` or `%ProgramData%\mvnxcron`. Windows restricts directory permissions to the running account, Administrators and SYSTEM.
 - `--remote-file` / `-RemoteFile` is optional. Without it, the scripts accept the `MVNXCRON_REMOTE_*` environment variables, keep an existing remote unless explicitly overridden, or create a SQLite remote on first install. Set `MVNXCRON_REMOTE_PROVIDER=none` for offline mode. Other CLI settings such as `MVNXCRON_PORT` also apply. `sudo` can filter environment variables; prefer a private JSON file for system setup.
-- Uninstall keeps data, account and binary by default. `--purge` / `-Purge` deletes the registered state, **including any SQLite remote inside it**, and the installer-created system account if verified. Purge requires a recognized directory named `mvnxcron`. Use `--help` / `-Help` for options.
+- Uninstall keeps data, account and binary by default. `--purge` / `-Purge` deletes the registered state, **including any SQLite remote inside it**, and the installer-created system account if verified. Purge requires a recognized directory named `mvnxcron` (or `mvnxcron-root` for the Windows root task). Use `--help` / `-Help` for options.
 
 ### Linux with systemd
 
@@ -353,11 +362,11 @@ User systemd units are enabled for the user session. To keep them running after 
 sudo loginctl enable-linger "$USER"
 ```
 
-Helper scripts for quick non-interactive setup and teardown of a user service are also provided in [`scripts/xcron-install.sh`](scripts/xcron-install.sh) and [`scripts/xcron-uninstall.sh`](scripts/xcron-uninstall.sh). Both `xcron-install.sh` and `xcron-install-system.sh` support `--remote-file <FILE>`, all remote providers via `MVNXCRON_REMOTE_PROVIDER` / `MVNXCRON_REMOTE_URL` / `MVNXCRON_REMOTE_TOKEN` / `MVNXCRON_REMOTE_DATABASE` (required for `mongo`, including Firestore MongoDB compatibility) / `MVNXCRON_REMOTE_NAMESPACE`, and offline mode (`MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true`).
+Helper scripts for quick non-interactive setup and teardown of a user service are also provided in [`scripts/xcron-gnu-install.sh`](scripts/xcron-gnu-install.sh) and [`scripts/xcron-gnu-uninstall.sh`](scripts/xcron-gnu-uninstall.sh). Both `xcron-gnu-install.sh` and `xcron-gnu-install-system.sh` support `--remote-file <FILE>`, all remote providers via `MVNXCRON_REMOTE_PROVIDER` / `MVNXCRON_REMOTE_URL` / `MVNXCRON_REMOTE_TOKEN` / `MVNXCRON_REMOTE_DATABASE` (required for `mongo`, including Firestore MongoDB compatibility) / `MVNXCRON_REMOTE_NAMESPACE`, and offline mode (`MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true`).
 
 ```sh
-./scripts/xcron-install.sh --remote-file examples/remote-mongo.json
-MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true ./scripts/xcron-install.sh
+./scripts/xcron-gnu-install.sh --remote-file examples/remote-mongo.json
+MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true ./scripts/xcron-gnu-install.sh
 ```
 
 A generated unit is at `~/.config/systemd/user/mvnxcron.service`. The `ExecStart` line includes all supplied runtime flags, **never** DB connection data. A mise shim at `~/.local/share/mise/shims/mvnxcron` wins over a normal PATH binary if it exists.
@@ -382,19 +391,33 @@ sudo journalctl -u mvnxcron.service -f
 
 The installer will **refuse a system service without `--service-user` or an explicit `--data-dir`**, and will refuse `--service-user root`. The service account must already have permission to read/write its private data directory and to run the intended shell and app jobs. Do not store secrets in the unit itself.
 
-The [systemd install helper](scripts/xcron-install-system.sh) creates a `mvnxcron` system user and group if missing on first install, with home `/var/lib/mvnxcron`, a `nologin` shell and default state in `/var/lib/mvnxcron/.local/state/mvnxcron`. It does not use the invoking sudo user as the service account. Install the executable in a location accessible to the account, e.g. `/usr/local/bin/mvnxcron`. The helper uses `runuser` to configure private state.
+The [systemd install helper](scripts/xcron-gnu-install-system.sh) creates a `mvnxcron` system user and group if missing on first install, with home `/var/lib/mvnxcron`, a `nologin` shell and default state in `/var/lib/mvnxcron/.local/state/mvnxcron`. It does not use the invoking sudo user as the service account. Install the executable in a location accessible to the account, e.g. `/usr/local/bin/mvnxcron`. The helper uses `runuser` to configure private state.
 
-Reinstall and [uninstall](scripts/xcron-uninstall-system.sh) reuse the unit's `User=` account. Other named accounts must exist. Ordinary uninstall keeps the account and group; `--purge` removes the installer-created account and its private group after deleting state. Repeat any custom `--data-dir` when reinstalling or purging.
+Reinstall and [uninstall](scripts/xcron-gnu-uninstall-system.sh) reuse the unit's `User=` account. Other named accounts must exist. Ordinary uninstall keeps the account and group; `--purge` removes the installer-created account and its private group after deleting state. Repeat any custom `--data-dir` when reinstalling or purging.
 
 ```sh
-sudo ./scripts/xcron-install-system.sh
-sudo ./scripts/xcron-uninstall-system.sh
+sudo ./scripts/xcron-gnu-install-system.sh
+sudo ./scripts/xcron-gnu-uninstall-system.sh
 
 # Alternatively, use an existing account:
-sudo ./scripts/xcron-install-system.sh --service-user ubuntu --remote-file examples/remote-mongo.json
-MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true sudo --preserve-env=MVNXCRON_REMOTE_PROVIDER,MVNXCRON_NO_REMOTE_SYNC ./scripts/xcron-install-system.sh --service-user ubuntu
-sudo ./scripts/xcron-uninstall-system.sh --service-user ubuntu
+sudo ./scripts/xcron-gnu-install-system.sh --service-user ubuntu --remote-file examples/remote-mongo.json
+MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true sudo --preserve-env=MVNXCRON_REMOTE_PROVIDER,MVNXCRON_NO_REMOTE_SYNC ./scripts/xcron-gnu-install-system.sh --service-user ubuntu
+sudo ./scripts/xcron-gnu-uninstall-system.sh --service-user ubuntu
 ```
+
+### Root-run boot service (Linux with systemd)
+
+When jobs must run as root (for example scripts and backups under `/root`), use the root helper instead of a non-root account. It copies the executable to `/usr/local/libexec/mvnxcron/mvnxcron`, writes a `mvnxcron.service` unit without `User=`, and uses root's private `~/.local/state/mvnxcron` by default:
+
+```sh
+sudo ./scripts/xcron-gnu-install-root.sh
+sudo ./scripts/xcron-gnu-uninstall-root.sh
+# With a custom state directory:
+sudo ./scripts/xcron-gnu-install-root.sh --data-dir /root/state/mvnxcron
+sudo ./scripts/xcron-gnu-uninstall-root.sh --data-dir /root/state/mvnxcron --purge
+```
+
+The CLI still refuses `service install --system --service-user root`; the root helpers write the native service definition directly and store remote credentials with `remote set` (stdin/environment, never in unit arguments). The Alpine, macOS and Windows root helpers follow the same pattern.
 
 ## 5. Scheduling, missed runs, retries, and history
 
@@ -520,7 +543,7 @@ For system installations on systemd, Alpine, macOS and Windows, **purge also rem
 On Linux (systemd and Alpine), purge also removes the `mvnxcron` group if the installer created it, its recorded GID still matches and no other account uses it. Pre-existing groups, shared groups and groups without a creation record are kept. Preserving a group while removing its same-named account requires `usermod`. On Alpine, purge automatically runs `apk add --no-cache shadow` if `usermod` is missing. If installation fails, purge stops before removing the service or data. macOS and Windows installers do not create a dedicated group.
 
 ```sh
-sudo ./scripts/xcron-uninstall-system.sh --purge         # systemd
+sudo ./scripts/xcron-gnu-uninstall-system.sh --purge     # systemd
 sudo ./scripts/xcron-alpine-uninstall-system.sh --purge  # Alpine
 sudo ./scripts/xcron-macos-uninstall-system.sh --purge   # macOS
 ```
@@ -528,6 +551,8 @@ sudo ./scripts/xcron-macos-uninstall-system.sh --purge   # macOS
 ```powershell
 .\scripts\xcron-windows-uninstall-system.ps1 -Purge     # elevated
 ```
+
+The root-run helpers (`xcron-gnu-*-root.sh`, `xcron-alpine-*-root.sh`, `xcron-macos-*-root.sh`, `xcron-windows-*-root.ps1`) create no OS account; their `--purge` / `-Purge` removes only the root/SYSTEM state directory after verifying ownership, permissions and the daemon lock.
 
 Remove the startup registration **and purge the selected local state**:
 

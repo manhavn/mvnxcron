@@ -1,8 +1,9 @@
-# Shared by the four Windows entry points. Requires 64-bit Windows PowerShell 5.1+.
+# Shared by the Windows entry points. Requires 64-bit Windows PowerShell 5.1+.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('install','uninstall')][string]$Action,
     [switch]$System,
+    [switch]$Root,
     [string]$ServiceUser = $env:MVNXCRON_SERVICE_USER,
     [string]$DataDir = $env:MVNXCRON_DATA_DIR,
     [string]$RemoteFile = $env:MVNXCRON_REMOTE_FILE,
@@ -11,9 +12,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Help) {
-    $suffix = if ($System) { '-system' } else { '' }
+    $suffix = if ($Root) { '-root' } elseif ($System) { '-system' } else { '' }
     Write-Output "Usage: .\xcron-windows-$Action$suffix.ps1 [-DataDir DIR]"
-    if ($System) {
+    if ($Root) {
+        Write-Output '  Boot task running mvnxcron.exe as SYSTEM (jobs requiring system privileges). Run elevated.'
+    } elseif ($System) {
         Write-Output '  -ServiceUser USER  Local standard account. Run elevated.'
         if ($Action -eq 'install') { Write-Output '  Creates mvnxcron if missing. Other account names must already exist.' }
     }
@@ -27,12 +30,16 @@ if ($Help) {
     Write-Output 'Set MVNXCRON_BIN to a stable executable if mvnxcron.exe is not on PATH.'
     return
 }
+if ($Root -and $System) { throw 'Use either -Root or -System, not both.' }
+if ($Root -and $ServiceUser) { throw '-ServiceUser cannot be used with the root script.' }
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) {
     throw 'Use 64-bit PowerShell on Windows.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-if ($System -and ![Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Run the system script from an elevated terminal.'
+$elevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (($System -or $Root) -and !$elevated) {
+    $message = if ($Root) { 'Run the root script from an elevated terminal.' } else { 'Run the system script from an elevated terminal.' }
+    throw $message
 }
 if ($env:MVNXCRON_BIN) {
     $exe = (Get-Item -LiteralPath $env:MVNXCRON_BIN).FullName
@@ -42,7 +49,7 @@ if ($env:MVNXCRON_BIN) {
 if (![IO.File]::Exists($exe) -or [IO.Path]::GetExtension($exe) -ne '.exe') { throw 'Set MVNXCRON_BIN to mvnxcron.exe.' }
 
 # The task registration, not the invoking administrator's profile, identifies the state.
-$name = if ($System) { 'mvnxcron-system' } else { 'mvnxcron-' + $identity.User.Value }
+$name = if ($Root) { 'mvnxcron-root' } elseif ($System) { 'mvnxcron-system' } else { 'mvnxcron-' + $identity.User.Value }
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
@@ -57,6 +64,17 @@ if ($task) {
         $command.Arguments -notmatch '^"--data-dir" "([^"]+)" ') {
         throw "Unexpected task definition: $name"
     }
+    if ($Root) {
+        $principal = $definition.Principal.UserId
+        $principalSid = if ($principal -match '^S-1-') {
+            [Security.Principal.SecurityIdentifier]::new($principal)
+        } else {
+            [Security.Principal.NTAccount]::new($principal).Translate([Security.Principal.SecurityIdentifier])
+        }
+        if ($principalSid.Value -ne 'S-1-5-18') {
+            throw 'Task principal is not SYSTEM; refusing to manage the root task.'
+        }
+    }
     $registered = $Matches[1]
     if ($DataDir -and [IO.Path]::GetFullPath($DataDir).TrimEnd('\') -ne $registered.TrimEnd('\')) {
         throw 'Data directory does not match the installed task.'
@@ -66,8 +84,9 @@ if ($task) {
     throw 'Cannot identify the installed task; refusing to purge.'
 }
 if (!$DataDir) {
-    $base = if ($System) { $env:ProgramData } else { $env:LOCALAPPDATA }
-    $DataDir = Join-Path $base 'mvnxcron'
+    $base = if ($Root -or $System) { $env:ProgramData } else { $env:LOCALAPPDATA }
+    $leaf = if ($Root) { 'mvnxcron-root' } else { 'mvnxcron' }
+    $DataDir = Join-Path $base $leaf
 }
 if ($DataDir -notmatch '^[a-z]:[\\/]') { throw 'Use an absolute local data directory.' }
 $DataDir = [IO.Path]::GetFullPath($DataDir).TrimEnd('\')
@@ -112,7 +131,9 @@ function New-ServiceAccount {
 if ($Action -eq 'install' -and $RemoteFile -and !(Test-Path -LiteralPath $RemoteFile -PathType Leaf)) {
     throw "Cannot read $RemoteFile"
 }
-if ($System -and ($Action -eq 'install' -or $ServiceUser -or $Purge)) {
+if ($Root) {
+    $runner = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+} elseif ($System -and ($Action -eq 'install' -or $ServiceUser -or $Purge)) {
     $registeredSid = $null
     $created = $false
     if ($task) {
@@ -176,7 +197,9 @@ function Initialize-State {
     # Protect secrets before remote set. Use well-known SIDs on localized Windows.
     $acl = [Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)
-    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544', $runner.Value)) {
+    $sids = @('S-1-5-18', 'S-1-5-32-544')
+    if ($runner.Value -notin $sids) { $sids += $runner.Value }
+    foreach ($sid in $sids) {
         $rights = if ($sid -eq $runner.Value -and $System) { 'Modify' } else { 'FullControl' }
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
             [Security.Principal.SecurityIdentifier]::new($sid), $rights, 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
@@ -199,6 +222,65 @@ function Invoke-CLI([string[]]$Options) {
     & $exe --data-dir $DataDir @Options
     if ($LASTEXITCODE -ne 0) { throw "mvnxcron failed (exit $LASTEXITCODE)." }
 }
+function Get-Option([string]$Key, [string]$Default) {
+    $value = [Environment]::GetEnvironmentVariable($Key, 'Process')
+    if ($value) { return $value }
+    return $Default
+}
+function Test-TrueOption([string]$Key) {
+    $value = [Environment]::GetEnvironmentVariable($Key, 'Process')
+    return $value -and $value -match '^(?i:true|yes|1)$'
+}
+function Assert-TaskLiteral([string]$Value) {
+    if ($Value -match '%[^%]*%' -or $Value -match '\$\(Arg\d') {
+        throw 'Task Scheduler expands %variables% and $(ArgN); use literal paths and arguments without these patterns.'
+    }
+}
+function ConvertTo-TaskArgument([string]$Value) {
+    $builder = [Text.StringBuilder]::new()
+    $slashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '"') {
+            [void]$builder.Append([char]'\', $slashes + 1)
+        }
+        [void]$builder.Append($ch)
+        if ($ch -eq '\') { $slashes++ } else { $slashes = 0 }
+    }
+    if ($slashes -gt 0) { [void]$builder.Append([char]'\', $slashes) }
+    return '"' + $builder.ToString() + '"'
+}
+function Remove-StateTree([string]$Target) {
+    # Delete reparse points themselves, never their targets.
+    $dir = [IO.DirectoryInfo]::new($Target)
+    foreach ($entry in $dir.GetFileSystemInfos()) {
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            if ($entry -is [IO.DirectoryInfo]) { [IO.Directory]::Delete($entry.FullName, $false) }
+            else { [IO.File]::Delete($entry.FullName) }
+        } elseif ($entry -is [IO.DirectoryInfo]) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+                $entry.Attributes = [IO.FileAttributes]::Normal
+            }
+            Remove-StateTree $entry.FullName
+        } else {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+                $entry.Attributes = [IO.FileAttributes]::Normal
+            }
+            [IO.File]::Delete($entry.FullName)
+        }
+    }
+    [IO.Directory]::Delete($Target, $false)
+}
+function Stop-RegisteredTask {
+    if (!$task -or $task.State -notin 2,4) { return }
+    $task.Stop(0)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $current = $folder.GetTask($name)
+        if ($current.State -in 1,3) { return }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.Elapsed.TotalSeconds -lt 10)
+    throw "Task $name did not stop."
+}
 
 # Do not leave credentials or offline overrides changed in the caller's session.
 $saved = @{}
@@ -206,6 +288,35 @@ foreach ($key in ($remoteKeys + 'MVNXCRON_NO_REMOTE_SYNC' + 'MVNXCRON_CONTROL_PO
     $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
 }
 try {
+    if ($Action -eq 'uninstall' -and $Root) {
+        Clear-RemoteOptions
+        Stop-RegisteredTask
+        if ($task) { $folder.DeleteTask($name, 0) }
+        if ($Purge) {
+            $leaf = Split-Path -Leaf $DataDir
+            $dir = Get-Item -LiteralPath $DataDir -Force
+            if ($leaf -notin @('mvnxcron','mvnxcron-root') -or
+                ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                !(Test-Path -LiteralPath "$DataDir\daemon.lock" -PathType Leaf)) {
+                throw "Refusing to purge unrecognized state: $DataDir"
+            }
+            $lock = $null
+            try {
+                $lock = [IO.File]::Open("$DataDir\daemon.lock", [IO.FileMode]::Open,
+                    [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            } catch {
+                throw "Refusing to purge an active daemon's state: $DataDir"
+            } finally {
+                if ($lock) { $lock.Dispose() }
+            }
+            Remove-StateTree $DataDir
+        } else {
+            Write-Output "Kept data: $DataDir"
+        }
+        if ($task) { Write-Output "Removed root-run mvnxcron task: $name" }
+        else { Write-Output 'mvnxcron root task not installed.' }
+        return
+    }
     if ($Action -eq 'uninstall') {
         Clear-RemoteOptions
         $options = @('uninstall','--yes')
@@ -238,9 +349,56 @@ try {
         }
     }
     Clear-RemoteOptions
-    $options = @('service','install')
-    if ($System) { $options += '--system','--service-user',$ServiceUser }
-    Invoke-CLI $options
+    if ($Root) {
+        $serviceArgs = [Collections.Generic.List[string]]::new()
+        $serviceArgs.Add('--data-dir'); $serviceArgs.Add($DataDir)
+        $serviceArgs.Add('--local-db'); $serviceArgs.Add((Get-Option 'MVNXCRON_LOCAL_DB' (Join-Path $DataDir 'cache.sqlite3')))
+        if (Test-TrueOption 'MVNXCRON_NO_LOG') {
+            $serviceArgs.Add('--no-log')
+        } else {
+            $serviceArgs.Add('--log-level'); $serviceArgs.Add((Get-Option 'MVNXCRON_LOG_LEVEL' 'info'))
+            $serviceArgs.Add('--log-format'); $serviceArgs.Add((Get-Option 'MVNXCRON_LOG_FORMAT' 'compact'))
+            $serviceArgs.Add('--log-file'); $serviceArgs.Add((Get-Option 'MVNXCRON_LOG_FILE' (Join-Path $DataDir 'daemon.log')))
+            if (Test-TrueOption 'MVNXCRON_NO_COLOR') { $serviceArgs.Add('--no-color') }
+        }
+        $serviceArgs.AddRange([string[]]@(
+            'run',
+            '--bind', (Get-Option 'MVNXCRON_BIND' '127.0.0.1'),
+            '--port', (Get-Option 'MVNXCRON_PORT' '57321'),
+            '--remote-check-secs', (Get-Option 'MVNXCRON_REMOTE_CHECK_SECS' '300'),
+            '--initial-sync-delay-secs', (Get-Option 'MVNXCRON_INITIAL_SYNC_DELAY_SECS' '30'),
+            '--max-parallel', (Get-Option 'MVNXCRON_MAX_PARALLEL' '4')))
+        if (Test-TrueOption 'MVNXCRON_NO_REMOTE_SYNC') { $serviceArgs.Add('--no-remote-sync') }
+        $argumentLine = ($serviceArgs | ForEach-Object { ConvertTo-TaskArgument $_ }) -join ' '
+        Assert-TaskLiteral $exe
+        Assert-TaskLiteral $argumentLine
+        $newDefinition = $scheduler.NewTask(0)
+        $trigger = $newDefinition.Triggers.Create(8) # TASK_TRIGGER_BOOT
+        $newDefinition.Principal.RunLevel = 1 # TASK_RUNLEVEL_HIGHEST
+        $newSettings = $newDefinition.Settings
+        $newSettings.ExecutionTimeLimit = 'PT0S'
+        $newSettings.DisallowStartIfOnBatteries = $false
+        $newSettings.StopIfGoingOnBatteries = $false
+        $newSettings.MultipleInstances = 2 # TASK_INSTANCES_IGNORE_NEW
+        $taskAction = $newDefinition.Actions.Create(0) # TASK_ACTION_EXEC
+        $taskAction.Path = $exe
+        $taskAction.Arguments = $argumentLine
+        $taskAction.WorkingDirectory = $DataDir
+        $task = $folder.RegisterTaskDefinition($name, $newDefinition, 6, 'NT AUTHORITY\SYSTEM', $null, 5, $null)
+        Stop-RegisteredTask
+        [void]$task.Run($null)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $current = $folder.GetTask($name)
+            if ($current.State -eq 4) { break }
+            Start-Sleep -Milliseconds 100
+        } while ($timer.Elapsed.TotalSeconds -lt 10)
+        if ($current.State -ne 4) { throw "Task $name did not start." }
+    } else {
+        $options = @('service','install')
+        if ($System) { $options += '--system','--service-user',$ServiceUser }
+        Invoke-CLI $options
+    }
     Remove-Item Env:MVNXCRON_CONTROL_PORT -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 50; $i++) {
         # Windows PowerShell 5.1 can turn redirected native stderr into a
@@ -256,6 +414,7 @@ try {
         }
         Start-Sleep -Milliseconds 200
     }
+    if ($Root) { try { Stop-RegisteredTask } catch {} }
     throw "The CMS did not respond. Check task $name and the daemon log."
 } finally {
     foreach ($key in $saved.Keys) {

@@ -7,7 +7,7 @@ REMOTE_FILE_ARG=""
 
 usage() {
   cat <<'EOF'
-Usage: xcron-install-system.sh [--service-user USER] [--data-dir DIR] [--remote-file FILE]
+Usage: xcron-gnu-install-system.sh [--service-user USER] [--data-dir DIR] [--remote-file FILE]
 
 Install and start mvnxcron as a system-wide systemd unit (/etc/systemd/system/mvnxcron.service)
 running under a non-root service account.
@@ -245,10 +245,10 @@ echo "Done [1]"
 #
 # 8) JSON config file (recommended for keeping secrets out of process arguments):
 #    run_mvnxcron_user --data-dir "$DATA_DIR" remote set --from-stdin < examples/remote-mongo.json
-#    # or pass: sudo ./scripts/xcron-install-system.sh --service-user "$SERVICE_USER" --remote-file examples/remote-mongo.json
+#    # or pass: sudo ./scripts/xcron-gnu-install-system.sh --service-user "$SERVICE_USER" --remote-file examples/remote-mongo.json
 #
 # 9) Offline / local-cache only (skip remote setup and disable background sync):
-#    MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true sudo --preserve-env=MVNXCRON_REMOTE_PROVIDER,MVNXCRON_NO_REMOTE_SYNC ./scripts/xcron-install-system.sh --service-user "$SERVICE_USER"
+#    MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true sudo --preserve-env=MVNXCRON_REMOTE_PROVIDER,MVNXCRON_NO_REMOTE_SYNC ./scripts/xcron-gnu-install-system.sh --service-user "$SERVICE_USER"
 # ---------------------------------------------------------------------------
 
 if [ -n "$REMOTE_FILE" ]; then

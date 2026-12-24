@@ -7,7 +7,7 @@ PURGE=false
 
 usage() {
   cat <<'EOF'
-Usage: xcron-uninstall-system.sh [--service-user USER] [--data-dir DIR] [--purge]
+Usage: xcron-gnu-uninstall-system.sh [--service-user USER] [--data-dir DIR] [--purge]
 
 Stop and remove the system-wide mvnxcron systemd service (/etc/systemd/system/mvnxcron.service).
 
