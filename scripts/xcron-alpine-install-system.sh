@@ -1,4 +1,12 @@
-#!/bin/bash
+#!/bin/sh
+# shellcheck shell=bash
+if [ -z "${BASH_VERSION:-}" ]; then
+  if [ ! -x /bin/bash ]; then
+    [ -f /etc/alpine-release ] && [ "$(id -u)" = 0 ] || { echo 'Run as root on Alpine Linux to install Bash.' >&2; exit 1; }
+    /sbin/apk add --no-cache bash || exit 1
+  fi
+  exec /bin/bash -- "$0" "$@"
+fi
 set -euo pipefail
 umask 077
 
@@ -50,7 +58,7 @@ done
 app=/usr/local/libexec/mvnxcron-alpine
 init=/etc/init.d/mvnxcron
 if [[ -e $init ]]; then
-  grep -Fxq '# Managed by xcron-alpine-install-system.sh' "$init" || die "Unmanaged service: $init"
+  grep -Eq '^# Managed by (mvnxcron|xcron-alpine-install-system\.sh)$' "$init" || die "Unmanaged service: $init"
 fi
 exec 9>/run/mvnxcron-install.lock
 flock -n 9 || die 'Another mvnxcron operation is in progress.'
@@ -78,10 +86,22 @@ if [[ -z $bin ]]; then
 fi
 [[ -f $bin && -x $bin && $bin != */mise/shims/* ]] || die 'Set MVNXCRON_BIN to the actual mvnxcron executable.'
 
+created_id=''
+created_gid=''
 if ! id "$user" >/dev/null 2>&1; then
   [[ $user == mvnxcron ]] || die "Unknown service user: $user"
-  getent group mvnxcron >/dev/null || addgroup -S mvnxcron
-  adduser -S -D -G mvnxcron -h /var/lib/mvnxcron -s /sbin/nologin mvnxcron
+  if ! getent group mvnxcron >/dev/null; then
+    addgroup -S mvnxcron
+    created_gid=$(getent group mvnxcron | cut -d: -f3)
+  fi
+  created_id=$(cat /proc/sys/kernel/random/uuid)
+  adduser -S -D -H -G mvnxcron -g "mvnxcron-$created_id" -h /var/lib/mvnxcron -s /sbin/nologin mvnxcron
+  if [[ -n $created_gid && $(getent group mvnxcron | cut -d: -f4) != mvnxcron ]]; then
+    addgroup mvnxcron mvnxcron
+  fi
+  if [[ ! -d /var/lib/mvnxcron ]]; then
+    install -d -m 700 -o mvnxcron -g mvnxcron /var/lib/mvnxcron
+  fi
 fi
 [[ $(id -u "$user") != 0 ]] || die 'The service must not run as root.'
 home=$(getent passwd "$user" | cut -d: -f6)
@@ -107,8 +127,12 @@ if [[ ! -e $data/cache.sqlite3 && ! -e $data/remote.secret.json && -n $(ls -A "$
   die "Not an empty or existing mvnxcron directory: $data"
 fi
 as_user chmod 700 "$data"
+if [[ $user == mvnxcron ]]; then
+  /bin/sh "$(dirname "$0")/xcron-system-account.sh" register "$data" "$created_id" "$created_gid"
+fi
 
-# A non-root daemon cannot traverse /root or depend on root's mise environment.
+# With umask 077, install -d would make missing intermediate directories root-only.
+[[ -d /usr/local/libexec ]] || install -d -m 755 /usr/local/libexec
 install -d -m 755 "$app"
 work=$(mktemp -d "$app/.install.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -138,43 +162,16 @@ else
         --log-file "${MVNXCRON_LOG_FILE:-$data/daemon.log}")
   if true_value "${MVNXCRON_NO_COLOR:-false}"; then run+=(--no-color); fi
 fi
-run+=(run --bind "${MVNXCRON_BIND:-127.0.0.1}" --port "$port"
+run+=(service install --system --service-user "$user" --bind "${MVNXCRON_BIND:-127.0.0.1}" --port "$port"
       --remote-check-secs "${MVNXCRON_REMOTE_CHECK_SECS:-300}"
       --initial-sync-delay-secs "${MVNXCRON_INITIAL_SYNC_DELAY_SECS:-30}"
       --max-parallel "${MVNXCRON_MAX_PARALLEL:-4}")
 if true_value "${MVNXCRON_NO_REMOTE_SYNC:-false}"; then run+=(--no-remote-sync); fi
 
-# Keep arbitrary paths out of OpenRC's eval of command_args. No remote secrets here.
-{
-  echo '#!/bin/bash'
-  printf 'cd %q || exit 1\n' "$home"
-  printf 'exec /usr/bin/env '
-  printf '%q ' -i "HOME=$home" "USER=$user" "LOGNAME=$user" PATH=/usr/local/bin:/usr/bin:/bin "${run[@]}"
-  echo
-} > "$work/run"
 printf '%s\n' "$user" "$data" > "$work/state"
-cat > "$work/init" <<EOF
-#!/sbin/openrc-run
-# Managed by xcron-alpine-install-system.sh
-description="mvnxcron job scheduler"
-supervisor=supervise-daemon
-command=$app/run
-command_user=$user
-umask=0077
-no_new_privs=yes
-respawn_delay=5
-respawn_max=5
-respawn_period=60
-
-depend() {
-  need localmount
-  use net
-}
-EOF
-install -m 755 "$work/run" "$app/run"
+"${run[@]}" 9>&-
 install -m 600 "$work/state" "$app/state"
-install -m 755 "$work/init" "$init"
-rc-service mvnxcron restart 9>&-
+rm -f "$app/run"
 for ((i=0; i<50; i++)); do
   if as_user "${cli[@]}" --control-timeout-secs 1 status >/dev/null 2>&1; then
     rc-service mvnxcron status

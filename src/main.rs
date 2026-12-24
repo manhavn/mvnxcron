@@ -46,7 +46,7 @@ Full Examples:
      mvnxcron --log-level off run
      mvnxcron --quiet sync
 
-  4) Manage systemd service (Linux):
+  4) Manage startup (systemd, OpenRC, macOS launchd or Windows Task Scheduler):
      mvnxcron --data-dir \"$HOME/.local/state/mvnxcron\" --log-level info service install --bind 127.0.0.1 --port 57321
      mvnxcron service status
      mvnxcron service logs -n 100 --follow
@@ -199,10 +199,10 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Start the scheduler daemon in the foreground (use systemd for background boot).
+    /// Start the scheduler in the foreground (use service install for automatic startup).
     #[command(after_long_help = RUN_EXAMPLES)]
     Run(RunArgs),
-    /// Install, manage, inspect logs, and remove Linux systemd units.
+    /// Manage login or boot startup with systemd, OpenRC, launchd or Windows Task Scheduler.
     #[command(after_long_help = SERVICE_EXAMPLES)]
     Service {
         #[command(subcommand)]
@@ -251,7 +251,7 @@ enum Commands {
         system: bool,
         #[arg(
             long,
-            help = "Delete local SQLite history and ALL stored DB credentials."
+            help = "Delete local state and credentials. With --system, also remove the installer-created account and its verified private group."
         )]
         purge: bool,
         #[arg(
@@ -387,7 +387,14 @@ fn init_logging(log: &LogArgs) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    init_logging(&cli.log)?;
+    // For service commands --log-file belongs to the daemon, not the installer.
+    // In particular, never open a service account's log as root.
+    if !matches!(
+        cli.command,
+        Commands::Service { .. } | Commands::Uninstall { .. }
+    ) {
+        init_logging(&cli.log)?;
+    }
     let explicit = cli.data_dir.is_some();
     let paths = Paths::new(cli.data_dir)?.with_local_db(cli.local_db);
     let quiet = cli.log.quiet;
@@ -510,11 +517,33 @@ async fn main() -> Result<()> {
             if !yes {
                 bail!("Uninstall requires --yes. Use --purge to delete credentials, SQLite history, and all local data.");
             }
+            if system && purge && !explicit {
+                bail!("--system --purge requires an explicit --data-dir");
+            }
+            let purge_root = purge
+                .then(|| service::confirm_safe_root(&paths.root))
+                .transpose()?;
+            #[cfg(target_os = "linux")]
+            if let Some(root) = purge_root.as_deref().filter(|_| system) {
+                service::unix_account_cleanup(root, "check")?;
+            }
             service::remove_unit(system, quiet)?;
-            if purge {
-                service::confirm_safe_root(&paths.root)?;
-                if paths.root.exists() {
+            if let Some(root) = purge_root {
+                if paths.root.try_exists()? {
+                    let lock_path = paths.root.join("daemon.lock");
+                    let lock = if lock_path.try_exists()? {
+                        let file = std::fs::File::open(lock_path)?;
+                        fs2::FileExt::try_lock_exclusive(&file)
+                            .context("Refusing to purge an active daemon's state")?;
+                        Some(file)
+                    } else {
+                        None
+                    };
                     std::fs::remove_dir_all(&paths.root)?;
+                    drop(lock);
+                }
+                if system {
+                    service::purge_account(&root)?;
                 }
                 if !quiet {
                     println!("Purged data directory: {}", paths.root.display());

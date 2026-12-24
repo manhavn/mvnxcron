@@ -7,8 +7,9 @@ usage() {
 Usage: xcron-alpine-install.sh [install] [--data-dir DIR] [--remote-file FILE]
        xcron-alpine-uninstall.sh [--data-dir DIR] [--purge]
 
-Start mvnxcron in the background as this user. For startup at boot use
-xcron-alpine-install-system.sh (OpenRC). Uninstall keeps data unless given --purge.
+Install in the OpenRC user default runlevel (Alpine 3.22+, XDG_RUNTIME_DIR).
+Start this runlevel at login with openrc -U default. For boot without login use
+xcron-alpine-install-system.sh. Uninstall keeps data unless given --purge.
 State: MVNXCRON_DATA_DIR (default: $HOME/.local/state/mvnxcron).
 Binary: mvnxcron on PATH or MVNXCRON_BIN pointing to the Alpine executable.
 Remote: --remote-file, MVNXCRON_REMOTE_FILE, or MVNXCRON_REMOTE_PROVIDER
@@ -47,9 +48,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+PATH="$PATH:$HOME/.local/bin:$HOME/.local/share/mise/shims"
+bin=${MVNXCRON_BIN:-mvnxcron}
+command -v "$bin" >/dev/null || die 'Install mvnxcron for Linux musl or set MVNXCRON_BIN.'
 if [ "$action" = uninstall ] && [ ! -d "$data" ]; then
-  echo 'mvnxcron is not running.'
-  exit 0
+  exec "$bin" --data-dir "$data" service remove
 fi
 mkdir -p -- "$data"
 data=$(realpath "$data")
@@ -99,6 +102,7 @@ if [ "$action" = uninstall ]; then
     done
     rm -f "$pidfile"
   fi
+  "$bin" --data-dir "$data" service remove 9>&-
   if [ "$purge" = true ]; then
     [ -f "$data/daemon.lock" ] && [ ! -e "$data/port" ] || die "Refusing to purge unrecognized or active state: $data"
     flock -n "$data/daemon.lock" rm -rf -- "$data"
@@ -109,13 +113,8 @@ if [ "$action" = uninstall ]; then
 fi
 
 if [ -n "$pid" ]; then
-  echo "mvnxcron is already running (PID $pid). Uninstall first to change settings."
-  exit 0
+  die "Legacy background daemon (PID $pid) is running. Uninstall first, without --purge."
 fi
-
-PATH="$PATH:$HOME/.local/bin:$HOME/.local/share/mise/shims"
-bin=${MVNXCRON_BIN:-mvnxcron}
-command -v "$bin" >/dev/null || die 'Install mvnxcron for Linux musl or set MVNXCRON_BIN.'
 
 # Let the CLI read credentials from stdin or its environment, never argv.
 if [ -n "$remote" ]; then
@@ -137,21 +136,15 @@ unset MVNXCRON_REMOTE_FILE MVNXCRON_REMOTE_PROVIDER MVNXCRON_REMOTE_URL \
   MVNXCRON_REMOTE_TOKEN MVNXCRON_REMOTE_DATABASE MVNXCRON_REMOTE_NAMESPACE
 
 log=${MVNXCRON_LOG_FILE:-$data/daemon.log}
-nohup "$bin" --data-dir "$data" run 9>&- </dev/null >>"$log" 2>&1 &
-pid=$!
-printf '%s\n' "$pid" > "$pidfile"
+"$bin" --data-dir "$data" --log-file "$log" service install 9>&-
 tries=0
 while [ "$tries" -lt 50 ]; do
-  sleep 0.1
-  if ! kill -0 "$pid" 2>/dev/null; then
-    rm -f "$pidfile"
-    die "mvnxcron exited during startup. See $log"
-  fi
-  if running && "$bin" --data-dir "$data" --control-timeout-secs 1 status >/dev/null 2>&1; then
-    printf 'Started mvnxcron (PID %s). Data: %s\nCMS: http://%s:%s\n' \
-      "$pid" "$data" "${MVNXCRON_BIND:-127.0.0.1}" "${MVNXCRON_PORT:-57321}"
+  if "$bin" --data-dir "$data" --control-timeout-secs 1 status >/dev/null 2>&1; then
+    "$bin" service status
+    printf 'Data: %s\nCMS: http://%s:%s\n' "$data" "${MVNXCRON_BIND:-127.0.0.1}" "${MVNXCRON_PORT:-57321}"
     exit 0
   fi
+  sleep 0.1
   tries=$((tries + 1))
 done
-die "PID $pid started but the CMS did not respond. See $log; use uninstall to stop it."
+die "The CMS did not respond. See $log or run mvnxcron service status."

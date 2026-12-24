@@ -12,9 +12,9 @@ Usage: xcron-uninstall-system.sh [--service-user USER] [--data-dir DIR] [--purge
 Stop and remove the system-wide mvnxcron systemd service (/etc/systemd/system/mvnxcron.service).
 
 Options:
-  --service-user USER   Service account used when installing (to infer default --data-dir).
+  --service-user USER   Defaults to the installed account or mvnxcron.
   --data-dir DIR        State directory to purge when --purge is specified.
-  --purge               Also delete the data directory (jobs, history, and credentials).
+  --purge               Delete data, the installer-created account and its private installer-created group.
   -h, --help            Show this help message and exit.
 EOF
 }
@@ -52,9 +52,20 @@ if [ "$(id -u)" -ne 0 ]; then
   exec sudo --preserve-env=MVNXCRON_SERVICE_USER,MVNXCRON_DATA_DIR,MVNXCRON_BIN "$0" "${ORIG_ARGS[@]}"
 fi
 
+UNIT=/etc/systemd/system/mvnxcron.service
 SERVICE_USER="${SERVICE_USER_ARG:-${MVNXCRON_SERVICE_USER:-}}"
-if [ -z "$SERVICE_USER" ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-  SERVICE_USER="$SUDO_USER"
+if [[ -f $UNIT ]]; then
+  installed_user=$(awk -F= '/^User=/{print $2; exit}' "$UNIT")
+  SERVICE_USER=${SERVICE_USER:-$installed_user}
+  if [[ -z $installed_user || $SERVICE_USER != "$installed_user" ]]; then
+    echo 'Error: Service account does not match the installed unit.' >&2
+    exit 1
+  fi
+fi
+SERVICE_USER=${SERVICE_USER:-mvnxcron}
+if [[ ! $SERVICE_USER =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ || $SERVICE_USER == root ]]; then
+  echo 'Error: Invalid service account.' >&2
+  exit 1
 fi
 
 SERVICE_HOME=""
@@ -63,6 +74,18 @@ if [ -n "$SERVICE_USER" ] && id "$SERVICE_USER" >/dev/null 2>&1; then
 fi
 
 DATA_DIR="${DATA_DIR_ARG:-${MVNXCRON_DATA_DIR:-}}"
+record=/etc/mvnxcron-system-account
+if [[ $PURGE == true && $SERVICE_USER == mvnxcron && -f $record && ! -L $record &&
+      $(stat -c '%u:%a' "$record") == 0:600 ]]; then
+  mapfile -t managed < "$record"
+  if [[ ( ${#managed[@]} == 3 || ${#managed[@]} == 4 ) && ${managed[0]} == "$(id -u mvnxcron)" && ${managed[2]} == /* ]]; then
+    DATA_DIR=${DATA_DIR:-${managed[2]}}
+    if [[ $DATA_DIR != "${managed[2]}" && ! $DATA_DIR -ef ${managed[2]} ]]; then
+      echo 'Error: Data directory does not match the installer record.' >&2
+      exit 1
+    fi
+  fi
+fi
 if [ -z "$DATA_DIR" ] && [ -n "$SERVICE_HOME" ]; then
   DATA_DIR="$SERVICE_HOME/.local/state/mvnxcron"
 fi
@@ -77,7 +100,7 @@ resolve_bin() {
     printf '%s\n' "$MVNXCRON_BIN"
     return
   fi
-  if [ -n "$SERVICE_HOME" ] && [ -x "$SERVICE_HOME/.local/share/mise/shims/mvnxcron" ]; then
+  if [[ $SERVICE_USER != mvnxcron && -n $SERVICE_HOME && -x $SERVICE_HOME/.local/share/mise/shims/mvnxcron ]]; then
     printf '%s\n' "$SERVICE_HOME/.local/share/mise/shims/mvnxcron"
     return
   fi
@@ -109,7 +132,7 @@ if [ "$PURGE" = true ]; then
   ARGS+=(--purge)
 fi
 
-if [ -n "$SERVICE_HOME" ] && [ -d "$SERVICE_HOME/.local/share/mise" ]; then
+if [[ $SERVICE_USER != mvnxcron && -n $SERVICE_HOME && -d $SERVICE_HOME/.local/share/mise ]]; then
   MISE_DATA_DIR="$SERVICE_HOME/.local/share/mise" \
   MISE_CONFIG_DIR="$SERVICE_HOME/.config/mise" \
     "$MVNXCRON_BIN_PATH" "${ARGS[@]}"

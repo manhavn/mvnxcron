@@ -21,8 +21,12 @@ impl Paths {
         } else if let Ok(v) = std::env::var("MVNXCRON_DATA_DIR") {
             PathBuf::from(v)
         } else if cfg!(windows) {
-            PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()))
-                .join("mvnxcron")
+            PathBuf::from(
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .context("LOCALAPPDATA not set; use --data-dir")?,
+            )
+            .join("mvnxcron")
         } else if let Ok(v) = std::env::var("XDG_STATE_HOME") {
             PathBuf::from(v).join("mvnxcron")
         } else {
@@ -106,11 +110,12 @@ pub fn write_private(path: &Path, value: &[u8]) -> Result<()> {
     {
         fs::write(&tmp, value)?;
     }
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(path)?;
+    // std::fs::rename replaces an existing file on Windows too. Don't remove
+    // the last good secret/port file before the replacement succeeds.
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(tmp);
+        return Err(error.into());
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 fn restrict_dir(dir: &Path) -> Result<()> {

@@ -4,11 +4,11 @@
 
 Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default CMS: `http://127.0.0.1:57321`
 
-> **Release status: source distribution, v0.1.3.** This project has not been compiled or integration-tested in the environment that generated it (Rust toolchain and crates.io access were not available). Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
+> **Release status: source distribution, v0.1.4.** Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
 
 ## Features
 
-- **Systemd integration (Linux):** user or system service; `enable --now`, start, stop, restart, status, remove. System services require an explicitly named non-root service account. `ExecStart` prefers the selected user's mise shim, then a normal PATH executable, then the current binary. Startup arguments are persisted in the unit; **remote DB credentials never appear in its command line**.
+- **Automatic startup:** install at login or boot using systemd, Alpine OpenRC, macOS launchd or Windows Task Scheduler. System services require a named unprivileged account. **Remote DB credentials never appear in the startup command line.**
 - **Always-available CLI control:** local, authenticated control endpoint lets `mvnxcron status`, `sync`, `backup`, `restore`, `admin token`, and `admin logout` work while the scheduler runs in another process. A per-data-directory exclusive lock prevents concurrent daemons.
 - **Two-database design:** remote **configuration** is authoritative; local SQLite **execution** and run history are authoritative. Local jobs are available immediately on startup; remote revision checks start after 30 seconds and repeat every 300 seconds. Jobs are downloaded only when their remote revision changes (or a forced sync is requested). Missed-run recovery starts no earlier than 30 seconds after startup **and** 10 seconds after the first **successful** remote sync. After sync, only jobs still enabled with `Run missed schedule` on can be recovered. A failed sync leaves catch-up paused until a later successful attempt; with `--no-remote-sync`, only the 30-second startup minimum applies.
 - **Six remote providers:** PostgreSQL, MySQL, SQLite file, libSQL/Turso, MongoDB, Firebase Realtime Database (REST). Adapter data is stored as one versioned configuration snapshot, protected by compare-and-swap or Firebase ETag.
@@ -206,13 +206,13 @@ See [`examples/env.example`](examples/env.example) for a copyable environment fi
 | `--initial-sync-delay-secs <SECS>` | `run` / `service install` | `MVNXCRON_INITIAL_SYNC_DELAY_SECS` | `30` | Delay before first remote sync after startup. |
 | `--max-parallel <N>` | `run` / `service install` | `MVNXCRON_MAX_PARALLEL` | `4` | Max concurrent job executions (`1..64`). |
 | `--no-remote-sync` | `run` / `service install` | `MVNXCRON_NO_REMOTE_SYNC` | `false` | Disable background remote polling; rely on cache & manual `sync`. |
-| `--remote-file <FILE>` | `run` / `service install` | `MVNXCRON_REMOTE_FILE` | — | Load & save remote JSON config before starting (not stored in systemd unit). |
+| `--remote-file <FILE>` | `run` / `service install` | `MVNXCRON_REMOTE_FILE` | — | Load & save remote JSON config before starting (not stored in the service definition). |
 | `--remote-provider <P>` / `--remote-url <U>` / `--remote-token <T>` / `--remote-database <D>` / `--remote-namespace <N>` | `run` / `service install` | `MVNXCRON_REMOTE_*` | `namespace=mvnxcron` | Save inline remote DB config before starting (user units only for `service install`; never written into `ExecStart`). |
 | `--from-stdin` / `--file <FILE>` / `--provider <P>` / `--url <U>` / `--token <T>` / `--database <D>` / `--namespace <N>` | `remote set` | `MVNXCRON_REMOTE_*` | `namespace=mvnxcron` | Save remote DB credentials privately in `<data-dir>/remote.secret.json`. |
 | `--if-changed` | `sync` | — | `false` | Pull from remote only when remote revision or identity changed. |
-| `--system`, `--service-user <USER>` | `service install` | — | user unit | Install system-wide systemd unit (requires explicit `--data-dir` + `--service-user`). |
-| `--system`, `-f`/`--follow`, `-n`/`--lines <N>` | `service logs` | — | `100` lines | Inspect systemd `journalctl` output for `mvnxcron.service`. |
-| `--system`, `--purge`, `--yes` | `uninstall` | — | — | Remove unit and optionally delete all local state. |
+| `--system`, `--service-user <USER>` | `service install` | — | user service | Install at boot (requires explicit `--data-dir` + `--service-user`). |
+| `--system`, `-f`/`--follow`, `-n`/`--lines <N>` | `service logs` | — | `100` lines | Read the systemd journal or daemon log file. |
+| `--system`, `--purge`, `--yes` | `uninstall` | — | — | Remove the service. System purge also deletes the verified installer-created account. |
 
 **Remote administration from another computer:** leave `--bind 127.0.0.1` and use an SSH tunnel (recommended):
 
@@ -224,7 +224,104 @@ ssh -N -L 57321:127.0.0.1:57321 user@YOUR_SERVER
 
 Avoid exposing a plaintext admin interface directly to the internet. If you bind to `0.0.0.0`, place the CMS behind TLS, authentication and firewall rules.
 
-## 4. Install Linux user systemd service (recommended for mise-installed users)
+## 4. Automatic startup at login or boot
+
+Install the executable in a stable location first. The installer starts it immediately; reinstall to change flags or the executable path. Use a separate data directory **and port** for each simultaneous instance. There is one registration per scope (one per user, one per machine).
+
+| OS | `service install` | `service install --system --service-user USER` |
+|---|---|---|
+| Linux with systemd | User unit, with lingering when permitted | System unit |
+| Alpine Linux | OpenRC user `default` runlevel | OpenRC system `default` runlevel |
+| macOS | LaunchAgent at GUI login | LaunchDaemon at boot |
+| Windows | Task at the current user's logon | Task at boot, without interactive login |
+
+```sh
+mvnxcron service install
+mvnxcron service status
+mvnxcron service logs -n 100 --follow
+mvnxcron service stop
+mvnxcron service start
+mvnxcron service restart
+mvnxcron service remove
+```
+
+For boot services, use an elevated terminal and add `--system` to each management command. Before installation create a private `--data-dir` owned and writable by the service account, grant it access to the executable, and configure any remote as that account using `remote set`. Do not pass remote overrides to system installation. User installs accept `--remote-file`. Use absolute paths for tasks and SQLite remote files; login shells and their environment are not loaded by these managers.
+
+Outside systemd the running executable is registered directly and logs default to `<data-dir>/daemon.log`. Repeat `--data-dir` for custom locations and system logs, or `--log-file` for a custom log (also overrides `journalctl` on systemd). Disabling logging does not create a log file. `service status` reports the manager's state; `mvnxcron status` checks the running daemon via its data directory.
+
+### Alpine Linux (OpenRC)
+
+Use a Linux **musl** binary. For user mode, Alpine 3.22+ needs `XDG_RUNTIME_DIR` and an [OpenRC user session](https://wiki.alpinelinux.org/wiki/OpenRC_User_Services) that enters `default` at login. If the session does not already start this runlevel, run `openrc -U default` in your login startup file. Do not use sudo for user mode. The installer registers `~/.config/rc/init.d/mvnxcron` (or `$XDG_CONFIG_HOME/rc/init.d/mvnxcron`) with `rc-update -U`.
+
+```sh
+mvnxcron service install
+rc-status -U
+
+# Alternatively, as root with an existing non-root account and private directory:
+/usr/local/bin/mvnxcron --data-dir /var/lib/mvnxcron service install --system --service-user runner
+```
+
+The Alpine helpers `scripts/xcron-alpine-install.sh` and `scripts/xcron-alpine-install-system.sh` additionally configure a SQLite remote by default. Run the system install and uninstall scripts as root; both install Bash automatically with `apk add --no-cache bash` if missing. The system installer can provision the `mvnxcron` account and copy the executable. User scripts need only `/bin/sh`. Use the matching `xcron-alpine-uninstall.sh` or `xcron-alpine-uninstall-system.sh` to remove a helper installation. Stop an older `nohup` installation with the user uninstall helper before migrating, without `--purge`.
+
+### macOS (launchd)
+
+Run `mvnxcron service install` from the logged-in GUI account, without sudo. The agent lives in `~/Library/LaunchAgents/`. For boot without login, use a LaunchDaemon in `/Library/LaunchDaemons/` instead:
+
+```sh
+sudo /usr/local/bin/mvnxcron --data-dir /var/lib/mvnxcron service install --system --service-user runner
+sudo mvnxcron --data-dir /var/lib/mvnxcron service logs --system
+```
+
+Both use label `com.github.manhavn.mvnxcron`. Stop unloads the job until start or the next login/boot; remove also deletes its plist.
+
+### Windows (Task Scheduler)
+
+Use 64-bit Windows PowerShell 5.1. The user task `mvnxcron-<SID>` uses the interactive token and defaults to `%LOCALAPPDATA%\mvnxcron`. For the boot task `mvnxcron-system`, use an elevated terminal, the LocalAccounts module and a dedicated enabled **local standard account** (not an administrator, built-in or domain account). Grant “Log on as a batch job” and restrict the directory ACLs to the service account and administrators. S4U does not store a password and cannot access EFS files or use Windows network credentials. Use local paths without `%variables%` or `$(ArgN)` substitutions.
+
+```powershell
+mvnxcron.exe service install
+
+# Alternative, elevated, after provisioning the account and private directory:
+mvnxcron.exe --data-dir C:\ProgramData\mvnxcron service install --system --service-user runner
+mvnxcron.exe service status --system
+mvnxcron.exe --data-dir C:\ProgramData\mvnxcron service logs --system
+mvnxcron.exe service remove --system
+```
+
+### macOS and Windows helper scripts
+
+Keep the scripts together in `scripts/`. Install the native executable first, on `PATH` or at `MVNXCRON_BIN`; the scripts register that installation, not a private copy. Choose one scope or use separate ports and data directories.
+
+Like Alpine, the **system install scripts create the local `mvnxcron` account on first install if missing**. They reuse existing accounts without resetting passwords or changing group memberships. Custom accounts (`--service-user runner` / `-ServiceUser runner`) must already exist. Ensure the executable and its parent directories are accessible to the service account. A deleted account behind an existing registration must be recovered manually.
+
+- macOS creates a non-root service account with password login disabled, `/usr/bin/false` as its shell and `/var/empty` as its home.
+- Windows creates a local standard account with a random, non-expiring password that the script does not print or save. Task Scheduler uses S4U. If organizational policy restricts [Log on as a batch job](https://learn.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/log-on-as-a-batch-job), the administrator must allow this account.
+
+```sh
+# macOS: GUI login, current user
+./scripts/xcron-macos-install.sh
+./scripts/xcron-macos-uninstall.sh
+
+# macOS: boot, create or reuse mvnxcron
+sudo ./scripts/xcron-macos-install-system.sh
+sudo ./scripts/xcron-macos-uninstall-system.sh
+```
+
+```powershell
+# Windows: current user's logon
+.\scripts\xcron-windows-install.ps1
+.\scripts\xcron-windows-uninstall.ps1
+
+# Windows: boot, elevated 64-bit PowerShell
+.\scripts\xcron-windows-install-system.ps1
+.\scripts\xcron-windows-uninstall-system.ps1
+```
+
+- `--data-dir` / `-DataDir` selects a dedicated absolute path. User mode uses the normal CLI default. System mode defaults to `/Library/Application Support/mvnxcron` or `%ProgramData%\mvnxcron`. Windows restricts directory permissions to the running account, Administrators and SYSTEM.
+- `--remote-file` / `-RemoteFile` is optional. Without it, the scripts accept the `MVNXCRON_REMOTE_*` environment variables, keep an existing remote unless explicitly overridden, or create a SQLite remote on first install. Set `MVNXCRON_REMOTE_PROVIDER=none` for offline mode. Other CLI settings such as `MVNXCRON_PORT` also apply. `sudo` can filter environment variables; prefer a private JSON file for system setup.
+- Uninstall keeps data, account and binary by default. `--purge` / `-Purge` deletes the registered state, **including any SQLite remote inside it**, and the installer-created system account if verified. Purge requires a recognized directory named `mvnxcron`. Use `--help` / `-Help` for options.
+
+### Linux with systemd
 
 ```sh
 mvnxcron \
@@ -285,16 +382,19 @@ sudo journalctl -u mvnxcron.service -f
 
 The installer will **refuse a system service without `--service-user` or an explicit `--data-dir`**, and will refuse `--service-user root`. The service account must already have permission to read/write its private data directory and to run the intended shell and app jobs. Do not store secrets in the unit itself.
 
-Helper scripts for quick setup and teardown of a system-wide service are also provided in [`scripts/xcron-install-system.sh`](scripts/xcron-install-system.sh) and [`scripts/xcron-uninstall-system.sh`](scripts/xcron-uninstall-system.sh):
+The [systemd install helper](scripts/xcron-install-system.sh) creates a `mvnxcron` system user and group if missing on first install, with home `/var/lib/mvnxcron`, a `nologin` shell and default state in `/var/lib/mvnxcron/.local/state/mvnxcron`. It does not use the invoking sudo user as the service account. Install the executable in a location accessible to the account, e.g. `/usr/local/bin/mvnxcron`. The helper uses `runuser` to configure private state.
+
+Reinstall and [uninstall](scripts/xcron-uninstall-system.sh) reuse the unit's `User=` account. Other named accounts must exist. Ordinary uninstall keeps the account and group; `--purge` removes the installer-created account and its private group after deleting state. Repeat any custom `--data-dir` when reinstalling or purging.
 
 ```sh
-sudo ./scripts/xcron-install-system.sh --service-user ubuntu
+sudo ./scripts/xcron-install-system.sh
+sudo ./scripts/xcron-uninstall-system.sh
+
+# Alternatively, use an existing account:
 sudo ./scripts/xcron-install-system.sh --service-user ubuntu --remote-file examples/remote-mongo.json
 MVNXCRON_REMOTE_PROVIDER=none MVNXCRON_NO_REMOTE_SYNC=true sudo --preserve-env=MVNXCRON_REMOTE_PROVIDER,MVNXCRON_NO_REMOTE_SYNC ./scripts/xcron-install-system.sh --service-user ubuntu
 sudo ./scripts/xcron-uninstall-system.sh --service-user ubuntu
 ```
-
-**macOS and Windows:** `mvnxcron run` and the CMS work as ordinary processes, but `service install` is intentionally Linux/systemd-only in this version. Configure an OS-native service wrapper yourself (launchd or Task Scheduler/service manager). Do not expect `systemctl` on these platforms.
 
 ## 5. Scheduling, missed runs, retries, and history
 
@@ -373,13 +473,13 @@ The script builds the following eight target triples:
 Successful assets appear in `dist/`, for example:
 
 ```text
-mvnxcron-v0.1.3-x86_64-unknown-linux-gnu.tar.gz
-mvnxcron-v0.1.3-aarch64-unknown-linux-musl.tar.gz
-mvnxcron-v0.1.3-x86_64-pc-windows-msvc.zip
-mvnxcron-v0.1.3-aarch64-apple-darwin.tar.gz
+mvnxcron-v0.1.4-x86_64-unknown-linux-gnu.tar.gz
+mvnxcron-v0.1.4-aarch64-unknown-linux-musl.tar.gz
+mvnxcron-v0.1.4-x86_64-pc-windows-msvc.zip
+mvnxcron-v0.1.4-aarch64-apple-darwin.tar.gz
 ```
 
-Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.3` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
+Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.4` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
 
 ### Install the published release through mise
 
@@ -404,7 +504,21 @@ Remove a user service while preserving configuration:
 mvnxcron service remove
 ```
 
-Remove the systemd unit **and purge all known local data**:
+For system installations on systemd, Alpine, macOS and Windows, **purge also removes the local `mvnxcron` user only if the installer created it**. Keep the Unix scripts together with `xcron-system-account.sh` and use a matching build of the CLI. The installer records the account identity and data directory outside service-writable state (`/etc/mvnxcron-system-account` on Unix, `HKLM\SOFTWARE\mvnxcron` on Windows). Normal uninstall keeps that record for reinstall. Pre-existing, custom and replacement accounts are preserved. Older installations without a creation record cannot be identified safely and keep their accounts. User-mode purge never removes an OS account.
+
+On Linux (systemd and Alpine), purge also removes the `mvnxcron` group if the installer created it, its recorded GID still matches and no other account uses it. Pre-existing groups, shared groups and groups without a creation record are kept. Preserving a group while removing its same-named account requires `usermod`. On Alpine, purge automatically runs `apk add --no-cache shadow` if `usermod` is missing. If installation fails, purge stops before removing the service or data. macOS and Windows installers do not create a dedicated group.
+
+```sh
+sudo ./scripts/xcron-uninstall-system.sh --purge         # systemd
+sudo ./scripts/xcron-alpine-uninstall-system.sh --purge  # Alpine
+sudo ./scripts/xcron-macos-uninstall-system.sh --purge   # macOS
+```
+
+```powershell
+.\scripts\xcron-windows-uninstall-system.ps1 -Purge     # elevated
+```
+
+Remove the startup registration **and purge the selected local state**:
 
 ```sh
 mvnxcron --data-dir "$HOME/.local/state/mvnxcron" uninstall --yes --purge
@@ -414,7 +528,7 @@ sudo /home/ubuntu/.local/share/mise/shims/mvnxcron \
   uninstall --system --yes --purge
 ```
 
-This deletes the systemd unit, SQLite cache and history, control credential, database secret file, PID/port metadata, and all files in the selected `mvnxcron` state directory. Safeguards reject purge targets that do not end in `mvnxcron` or point to broad root directories. It **does not** wipe remote database contents, journals that were already exported, backups you copied elsewhere, external script outputs, shell history, or a binary owned by your package manager. For an executable installed with mise:
+This removes the service and deletes **all files** in the selected `mvnxcron` directory, including SQLite history, credentials and any SQLite remote file stored there. System purge requires an explicit `--data-dir`. Purge rejects active daemons, broad root directories and paths that do not end in `mvnxcron`. Data and logs outside that directory and package-managed binaries are not removed. For an executable installed with mise:
 
 ```sh
 mise uninstall -g github:manhavn/mvnxcron
@@ -435,7 +549,8 @@ Security notes:
 
 ```text
 src/main.rs       CLI / local control
-src/service.rs    systemd unit generation, mise shim selection
+src/service.rs    startup options, service commands and file logs
+src/service/      systemd, OpenRC, launchd and Windows Task Scheduler
 src/daemon.rs     daemon lifecycle, singleton lock, sync loop, token state
 src/api.rs        authenticated CMS and localhost control APIs
 src/remote.rs     SQL / libSQL / Mongo / Firebase adapters
@@ -454,7 +569,7 @@ scripts/          build / format / test / release packaging
 - Five-field minute-level cron only, **latest due cycle** catch-up only, no unlimited replay, and no guarantee of exactly-once external side effects after process or OS crashes.
 - Remote config is a **single versioned document/row**. The architecture is efficient for up to 5000 jobs but isn't designed for thousands of independently edited jobs per second.
 - `libsql` remote is supported through its HTTP protocol; a local SQLite file is a separate adapter and not a libSQL embedded replica.
-- Firebase bearer renewal, automatic certificate management, encrypted-at-rest secret vaults, launchd installation, Windows Service installation, and resource-isolated child execution are **not** implemented.
+- Windows startup uses Task Scheduler, not the Windows Service Control Manager. Firebase bearer renewal, automatic certificate management, encrypted-at-rest secret vaults and resource-isolated child execution are **not** implemented.
 - Automatic cleanup can delete only state owned by mvnxcron itself, not external credentials, remote data, downloaded backups, or arbitrary files produced by user scripts.
 
 ---

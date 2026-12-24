@@ -14,7 +14,8 @@ running under a non-root service account.
 
 Options:
   --service-user USER   Non-root Linux user to run the service (or set MVNXCRON_SERVICE_USER).
-                        Defaults to $SUDO_USER when run via sudo by a non-root user.
+                        Defaults to the installed account, or mvnxcron on first install.
+                        Only mvnxcron is created automatically. Other users must exist.
   --data-dir DIR        State directory owned by the service user (or set MVNXCRON_DATA_DIR).
                         Defaults to <SERVICE_HOME>/.local/state/mvnxcron.
   --remote-file FILE    Load complete remote JSON config via --from-stdin
@@ -43,7 +44,7 @@ Environment variables (all optional):
   MVNXCRON_NO_LOG                   true|false - disable all tracing logs (default: false)
   MVNXCRON_NO_COLOR                 true|false - disable ANSI colors in logs (default: false)
   MVNXCRON_BIN                      Explicit path to mvnxcron binary
-  MVNXCRON_SSH_TARGET               SSH target printed in tunnel hint (default: <SERVICE_USER>@<hostname>)
+  MVNXCRON_SSH_TARGET               SSH target printed in tunnel hint (default: <SUDO_USER or root>@<hostname>)
 EOF
 }
 
@@ -88,17 +89,42 @@ is_true() {
   esac
 }
 
-SERVICE_USER="${SERVICE_USER_ARG:-${MVNXCRON_SERVICE_USER:-}}"
-if [ -z "$SERVICE_USER" ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-  SERVICE_USER="$SUDO_USER"
-fi
+die() { echo "Error: $*" >&2; exit 1; }
 
-if [ -z "$SERVICE_USER" ] || [ "$SERVICE_USER" = "root" ] || ! id "$SERVICE_USER" >/dev/null 2>&1; then
-  echo "Error: mvnxcron service install --system requires an existing non-root --service-user." >&2
-  echo "Pass --service-user <user> (e.g. --service-user ubuntu), or create a dedicated account first:" >&2
-  echo "  sudo useradd -r -m -s /usr/sbin/nologin mvnxcron" >&2
-  exit 1
+UNIT=/etc/systemd/system/mvnxcron.service
+SERVICE_USER="${SERVICE_USER_ARG:-${MVNXCRON_SERVICE_USER:-}}"
+if [[ -f $UNIT ]]; then
+  installed_user=$(awk -F= '/^User=/{print $2; exit}' "$UNIT")
+  [[ -n $installed_user ]] || die "No service account in $UNIT."
+  SERVICE_USER=${SERVICE_USER:-$installed_user}
+  [[ $SERVICE_USER == "$installed_user" ]] || die 'Service account does not match the installed unit.'
 fi
+SERVICE_USER=${SERVICE_USER:-mvnxcron}
+[[ $SERVICE_USER =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || die 'Invalid service account.'
+REMOTE_FILE="${REMOTE_FILE_ARG:-${MVNXCRON_REMOTE_FILE:-}}"
+[[ -z $REMOTE_FILE || ( -f $REMOTE_FILE && -r $REMOTE_FILE ) ]] || die "Cannot read $REMOTE_FILE"
+
+created_id=''
+created_gid=''
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+  [[ $SERVICE_USER == mvnxcron && ! -e $UNIT ]] ||
+    die "Unknown service account: $SERVICE_USER. Only mvnxcron is created on first install."
+  nologin=$(command -v nologin) || die 'Install nologin before creating the service account.'
+  if ! getent group mvnxcron >/dev/null; then
+    groupadd --system mvnxcron
+    created_gid=$(getent group mvnxcron | cut -d: -f3)
+  fi
+  created_id=$(cat /proc/sys/kernel/random/uuid)
+  useradd --system --gid mvnxcron --no-create-home --home-dir /var/lib/mvnxcron \
+    --comment "mvnxcron-$created_id" --shell "$nologin" mvnxcron
+  # Explicit membership distinguishes a recycled, empty group with the same GID.
+  if [[ -n $created_gid ]]; then gpasswd -a mvnxcron mvnxcron; fi
+  if [[ ! -d /var/lib/mvnxcron ]]; then
+    install -d -m 700 -o mvnxcron -g mvnxcron /var/lib/mvnxcron
+  fi
+  echo 'Created system account mvnxcron.'
+fi
+[[ $(id -u "$SERVICE_USER") != 0 ]] || die 'The service must not run as root.'
 
 SERVICE_HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6)"
 if [ -z "$SERVICE_HOME" ]; then
@@ -109,12 +135,9 @@ SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
 
 DATA_DIR="${DATA_DIR_ARG:-${MVNXCRON_DATA_DIR:-$SERVICE_HOME/.local/state/mvnxcron}}"
 LOCAL_DB="${MVNXCRON_LOCAL_DB:-$DATA_DIR/cache.sqlite3}"
-REMOTE_FILE="${REMOTE_FILE_ARG:-${MVNXCRON_REMOTE_FILE:-}}"
 REMOTE_PROVIDER="${MVNXCRON_REMOTE_PROVIDER:-sqlite}"
 REMOTE_URL="${MVNXCRON_REMOTE_URL:-}"
-REMOTE_TOKEN="${MVNXCRON_REMOTE_TOKEN:-}"
 REMOTE_DATABASE="${MVNXCRON_REMOTE_DATABASE:-}"
-REMOTE_NAMESPACE="${MVNXCRON_REMOTE_NAMESPACE:-mvnxcron}"
 NO_REMOTE_SYNC="${MVNXCRON_NO_REMOTE_SYNC:-false}"
 
 BIND="${MVNXCRON_BIND:-127.0.0.1}"
@@ -129,14 +152,14 @@ LOG_FILE="${MVNXCRON_LOG_FILE:-}"
 NO_LOG="${MVNXCRON_NO_LOG:-false}"
 NO_COLOR="${MVNXCRON_NO_COLOR:-false}"
 
-SSH_TARGET="${MVNXCRON_SSH_TARGET:-$SERVICE_USER@$(hostname -f 2>/dev/null || hostname)}"
+SSH_TARGET="${MVNXCRON_SSH_TARGET:-${SUDO_USER:-root}@$(hostname -f 2>/dev/null || hostname)}"
 
 resolve_bin() {
   if [ -n "${MVNXCRON_BIN:-}" ] && [ -x "${MVNXCRON_BIN}" ]; then
     printf '%s\n' "$MVNXCRON_BIN"
     return
   fi
-  if [ -x "$SERVICE_HOME/.local/share/mise/shims/mvnxcron" ]; then
+  if [[ $SERVICE_USER != mvnxcron && -x $SERVICE_HOME/.local/share/mise/shims/mvnxcron ]]; then
     printf '%s\n' "$SERVICE_HOME/.local/share/mise/shims/mvnxcron"
     return
   fi
@@ -160,7 +183,7 @@ if [ -z "$MVNXCRON_BIN_PATH" ]; then
 fi
 
 run_mvnxcron_root() {
-  if [ -d "$SERVICE_HOME/.local/share/mise" ]; then
+  if [[ $SERVICE_USER != mvnxcron && -d $SERVICE_HOME/.local/share/mise ]]; then
     MISE_DATA_DIR="$SERVICE_HOME/.local/share/mise" \
     MISE_CONFIG_DIR="$SERVICE_HOME/.config/mise" \
       "$MVNXCRON_BIN_PATH" "$@"
@@ -169,13 +192,31 @@ run_mvnxcron_root() {
   fi
 }
 
-run_mvnxcron_user() {
-  sudo -H -u "$SERVICE_USER" "$MVNXCRON_BIN_PATH" "$@"
+as_user() {
+  runuser -u "$SERVICE_USER" -- "$@"
 }
 
-mkdir -p "$DATA_DIR"
-chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR"
-chmod 700 "$DATA_DIR"
+run_mvnxcron_user() {
+  as_user "$MVNXCRON_BIN_PATH" "$@"
+}
+
+as_user test -x "$MVNXCRON_BIN_PATH" ||
+  die "Install mvnxcron in a location accessible to $SERVICE_USER, such as /usr/local/bin."
+[[ $DATA_DIR == /* && ! -L $DATA_DIR ]] || die 'Use an absolute data directory, not a symlink.'
+if [[ ! -d $DATA_DIR ]]; then
+  if [[ $DATA_DIR == "$SERVICE_HOME"/* ]]; then
+    as_user mkdir -p -- "$DATA_DIR"
+  else
+    install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" -- "$DATA_DIR"
+  fi
+fi
+[[ ! $DATA_DIR -ef / && ! $DATA_DIR -ef $SERVICE_HOME &&
+   $(stat -c %u "$DATA_DIR") == "$(id -u "$SERVICE_USER")" ]] ||
+  die "Use a dedicated data directory owned by $SERVICE_USER."
+as_user chmod 700 -- "$DATA_DIR"
+if [[ $SERVICE_USER == mvnxcron ]]; then
+  /bin/sh "$(dirname "$0")/xcron-system-account.sh" register "$DATA_DIR" "$created_id" "$created_gid"
+fi
 echo "Done [1]"
 
 # ---------------------------------------------------------------------------
@@ -211,14 +252,14 @@ echo "Done [1]"
 # ---------------------------------------------------------------------------
 
 if [ -n "$REMOTE_FILE" ]; then
-  if [ ! -f "$REMOTE_FILE" ] || [ ! -r "$REMOTE_FILE" ]; then
-    echo "Error: remote config file not readable: $REMOTE_FILE" >&2
-    exit 1
-  fi
-  run_mvnxcron_user --data-dir "$DATA_DIR" remote set --from-stdin < "$REMOTE_FILE"
+  unset MVNXCRON_REMOTE_PROVIDER MVNXCRON_REMOTE_URL MVNXCRON_REMOTE_TOKEN MVNXCRON_REMOTE_DATABASE MVNXCRON_REMOTE_NAMESPACE
+  run_mvnxcron_user --data-dir "$DATA_DIR" --no-log remote set --from-stdin < "$REMOTE_FILE"
+elif [[ -f $DATA_DIR/remote.secret.json && -z ${MVNXCRON_REMOTE_PROVIDER:-} && -z $REMOTE_URL ]]; then
+  echo 'Keeping existing remote configuration.'
 else
   case "$REMOTE_PROVIDER" in
     none|skip)
+      NO_REMOTE_SYNC=true
       echo "Skipping remote configuration (provider=$REMOTE_PROVIDER)"
       ;;
     sqlite|postgres|mysql|libsql|mongo|firebase)
@@ -233,17 +274,8 @@ else
         echo "Error: MVNXCRON_REMOTE_DATABASE is required for provider 'mongo' (e.g. MVNXCRON_REMOTE_DATABASE=mvnxcron)." >&2
         exit 1
       fi
-      REMOTE_ARGS=(--provider "$REMOTE_PROVIDER" --url "$REMOTE_URL")
-      if [ -n "$REMOTE_TOKEN" ]; then
-        REMOTE_ARGS+=(--token "$REMOTE_TOKEN")
-      fi
-      if [ -n "$REMOTE_DATABASE" ]; then
-        REMOTE_ARGS+=(--database "$REMOTE_DATABASE")
-      fi
-      if [ -n "$REMOTE_NAMESPACE" ]; then
-        REMOTE_ARGS+=(--namespace "$REMOTE_NAMESPACE")
-      fi
-      run_mvnxcron_user --data-dir "$DATA_DIR" remote set "${REMOTE_ARGS[@]}"
+      export MVNXCRON_REMOTE_PROVIDER="$REMOTE_PROVIDER" MVNXCRON_REMOTE_URL="$REMOTE_URL"
+      run_mvnxcron_user --data-dir "$DATA_DIR" --no-log remote set
       ;;
     *)
       echo "Error: unsupported MVNXCRON_REMOTE_PROVIDER='$REMOTE_PROVIDER' (expected: sqlite, postgres, mysql, libsql, mongo, firebase, none)." >&2
@@ -305,9 +337,6 @@ echo "Done [5]"
 #run_mvnxcron_user --data-dir "$DATA_DIR" backup --out "/tmp/mvnxcron-jobs.json"
 #run_mvnxcron_user --data-dir "$DATA_DIR" restore --file "/tmp/mvnxcron-jobs.json"
 
+printf 'Admin: sudo -H -u %q %q --data-dir %q admin token\n' "$SERVICE_USER" "$MVNXCRON_BIN_PATH" "$DATA_DIR"
 echo "ssh -N -o ExitOnForwardFailure=yes -L ${PORT}:127.0.0.1:${PORT} ${SSH_TARGET}"
-echo "ssh ${SSH_TARGET} \"mvnxcron --data-dir \\\"${DATA_DIR}\\\" admin token\"; ssh -N -o ExitOnForwardFailure=yes -L ${PORT}:127.0.0.1:${PORT} ${SSH_TARGET}"
-
-echo "Example: If you are running mvnxcron on a remote server (e.g., 192.168.110.4):"
-echo 'ssh root@192.168.110.4 "mvnxcron --data-dir \"/root/.local/state/mvnxcron\" admin token"; ssh -N -o ExitOnForwardFailure=yes -L 57321:127.0.0.1:57321 root@192.168.110.4'
 echo "Then open your browser to http://localhost:${PORT}"

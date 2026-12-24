@@ -3,11 +3,26 @@ use crate::{
     store::Paths,
 };
 use anyhow::{bail, Context, Result};
+#[cfg(unix)]
+use std::process::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod launchd;
+#[cfg(target_os = "linux")]
+mod openrc;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows;
+
+#[cfg(target_os = "macos")]
+use launchd as platform;
+#[cfg(windows)]
+use windows as platform;
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
@@ -289,6 +304,12 @@ impl RunArgs {
 
 const SERVICE_INSTALL_EXAMPLES: &str = "\
 Examples:
+  # Current user (systemd, OpenRC user default runlevel, macOS GUI or Windows logon)
+  mvnxcron service install
+
+  # Windows system task (elevated PowerShell, existing local standard account)
+  mvnxcron --data-dir C:\\ProgramData\\mvnxcron service install --system --service-user runner
+
   # Install user service with full flags (data-dir, local-db, runtime, log file)
   mvnxcron --data-dir \"$HOME/.local/state/mvnxcron\" \\
     --local-db \"$HOME/.local/state/mvnxcron/cache.sqlite3\" \\
@@ -313,44 +334,45 @@ const SERVICE_LOGS_EXAMPLES: &str = "\
 Examples:
   mvnxcron service logs -n 200
   mvnxcron service logs --follow
-  sudo mvnxcron service logs --system -n 100 --follow";
+  sudo mvnxcron --data-dir /var/lib/mvnxcron service logs --system -n 100 --follow";
 
 #[derive(clap::Subcommand, Debug)]
 pub enum ServiceAction {
-    /// Install (or replace) and enable a systemd service. Linux only.
+    /// Install, enable and start the native service at user login or system boot.
     #[command(after_long_help = SERVICE_INSTALL_EXAMPLES)]
     Install {
-        #[arg(long, help = "Install a system-wide unit instead of a per-user unit.")]
+        #[arg(long, help = "Start at system boot instead of user login.")]
         system: bool,
         #[arg(
             long,
-            help = "Non-root account running a system service; required with --system."
+            requires = "system",
+            help = "Unprivileged service account (Windows: local standard user); required with --system."
         )]
         service_user: Option<String>,
         #[command(flatten)]
         run: RunArgs,
     },
-    /// Start the existing systemd service.
+    /// Start the installed service.
     Start {
         #[arg(long, help = "Manage the system-wide unit instead of the user unit.")]
         system: bool,
     },
-    /// Stop the existing systemd service.
+    /// Stop the installed service.
     Stop {
         #[arg(long, help = "Manage the system-wide unit instead of the user unit.")]
         system: bool,
     },
-    /// Restart the existing systemd service.
+    /// Restart the installed service.
     Restart {
         #[arg(long, help = "Manage the system-wide unit instead of the user unit.")]
         system: bool,
     },
-    /// Show systemd unit state.
+    /// Show native service state.
     Status {
         #[arg(long, help = "Inspect the system-wide unit instead of the user unit.")]
         system: bool,
     },
-    /// Show systemd journal logs for mvnxcron.service (Linux only).
+    /// Read the systemd journal or the daemon log (--log-file or <data-dir>/daemon.log).
     #[command(after_long_help = SERVICE_LOGS_EXAMPLES)]
     Logs {
         #[arg(long, help = "Inspect the system-wide unit instead of the user unit.")]
@@ -372,207 +394,124 @@ pub enum ServiceAction {
     },
 }
 
-fn unit_dir(system: bool) -> Result<PathBuf> {
-    if system {
-        Ok(PathBuf::from("/etc/systemd/system"))
-    } else {
-        let home = std::env::var("HOME").context("HOME missing")?;
-        Ok(PathBuf::from(home).join(".config/systemd/user"))
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Start,
+    Stop,
+    Restart,
+    Status,
+    Remove,
 }
-fn systemctl(system: bool, args: &[&str]) -> Result<()> {
-    let mut command = Command::new("systemctl");
-    if !system {
-        command.arg("--user");
+
+struct Startup {
+    exe: PathBuf,
+    args: Vec<String>,
+    user: Option<String>,
+    root: PathBuf,
+}
+
+#[cfg(unix)]
+fn unix_uid(user: Option<&str>) -> Result<u32> {
+    let out = Command::new("/usr/bin/id").arg("-u").args(user).output()?;
+    if !out.status.success() {
+        bail!(
+            "Cannot resolve account: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
-    let status = command
-        .args(args)
-        .status()
-        .context("Could not execute systemctl")?;
-    if !status.success() {
-        bail!("systemctl {:?} failed ({status})", args);
+    Ok(std::str::from_utf8(&out.stdout)?.trim().parse()?)
+}
+
+#[cfg(unix)]
+fn check_account(user: &str, root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if user.starts_with('-')
+        || !user
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    {
+        bail!("Invalid service user");
+    }
+    let uid = unix_uid(Some(user))?;
+    if uid == 0 {
+        bail!("Refusing to execute arbitrary cron jobs as root");
+    }
+    let dir =
+        fs::metadata(root).with_context(|| format!("Create {} as {user} first", root.display()))?;
+    if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o700 != 0o700 {
+        bail!("--data-dir must be owned and writable by {user}");
     }
     Ok(())
 }
 
-/// Parses `loginctl show-user <user> -p Linger` output into `Some(true|false)` when recognized.
-fn parse_linger_enabled(output: &str) -> Option<bool> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("yes") || trimmed.eq_ignore_ascii_case("linger=yes") {
-            return Some(true);
-        }
-        if trimmed.eq_ignore_ascii_case("no") || trimmed.eq_ignore_ascii_case("linger=no") {
-            return Some(false);
-        }
+#[cfg(target_os = "linux")]
+fn uses_openrc() -> bool {
+    !Path::new("/run/systemd/system").is_dir() && Path::new("/sbin/openrc-run").is_file()
+}
+
+fn uses_journal() -> bool {
+    #[cfg(target_os = "linux")]
+    return !uses_openrc();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+#[cfg(target_os = "linux")]
+mod systemd;
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    if path
+        .to_str()
+        .context("Service paths must be valid UTF-8")?
+        .contains(['\r', '\n'])
+    {
+        bail!("Service paths cannot contain newlines");
     }
-    None
+    Ok(path)
 }
 
-fn current_username() -> Option<String> {
-    if let Ok(output) = Command::new("id").arg("-un").output() {
-        if output.status.success() {
-            let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if !name.is_empty() {
-                return Some(name);
-            }
+fn prepare(paths: &Paths, log: &LogArgs, run: &RunArgs, user: Option<String>) -> Result<Startup> {
+    let root = absolute(&paths.root)?;
+    if let Some(account) = user.as_deref() {
+        if run.remote.is_specified() {
+            bail!("Configure remote first as --service-user using 'mvnxcron remote set', not --remote-* with --system");
         }
+        if account.trim().is_empty() {
+            bail!("--system requires --service-user NONROOT_USER");
+        }
+        #[cfg(unix)]
+        check_account(account, &root)?;
     }
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
-/// Ensures systemd lingering is enabled for user units, printing a non-fatal warning on failure.
-fn ensure_user_linger(quiet: bool) {
-    let Some(user) = current_username() else {
-        if !quiet {
-            eprintln!(
-                "Warning: could not determine current user to verify systemd lingering. Verify with: loginctl show-user \"$USER\" -p Linger"
-            );
-        }
-        return;
-    };
-
-    let show = Command::new("loginctl")
-        .args(["show-user", &user, "-p", "Linger"])
-        .output();
-    let parsed = match show {
-        Ok(out) if out.status.success() => {
-            parse_linger_enabled(&String::from_utf8_lossy(&out.stdout))
-        }
-        Ok(out) => {
-            if !quiet {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                let detail = if err.is_empty() {
-                    format!("exit {}", out.status)
-                } else {
-                    err
-                };
-                eprintln!(
-                    "Warning: could not check systemd lingering for user '{user}' ({detail}). Verify with: loginctl show-user {user} -p Linger (and enable with: sudo loginctl enable-linger {user})"
-                );
-            }
-            return;
-        }
-        Err(err) => {
-            if !quiet {
-                eprintln!(
-                    "Warning: could not run loginctl to check systemd lingering for user '{user}' ({err}). Verify with: loginctl show-user {user} -p Linger"
-                );
-            }
-            return;
-        }
-    };
-
-    match parsed {
-        Some(true) => {}
-        Some(false) => match Command::new("loginctl")
-            .args(["enable-linger", &user])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                if !quiet {
-                    println!(
-                        "Enabled systemd lingering for user {user} so the service stays running after logout."
-                    );
-                }
-            }
-            Ok(out) => {
-                if !quiet {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                    let reason = if err.is_empty() {
-                        format!(" ({})", out.status)
-                    } else {
-                        format!(" ({err})")
-                    };
-                    eprintln!(
-                        "Warning: systemd lingering is disabled for user '{user}'{reason}. Without lingering, mvnxcron.service stops shortly after logout and does not start at boot. Enable it with: sudo loginctl enable-linger {user}"
-                    );
-                }
-            }
-            Err(err) => {
-                if !quiet {
-                    eprintln!(
-                        "Warning: systemd lingering is disabled for user '{user}' ({err}). Without lingering, mvnxcron.service stops shortly after logout and does not start at boot. Enable it with: sudo loginctl enable-linger {user}"
-                    );
-                }
-            }
-        },
-        None => {
-            if !quiet {
-                eprintln!(
-                    "Warning: could not determine systemd lingering state for user '{user}'. Verify with: loginctl show-user {user} -p Linger (and enable with: sudo loginctl enable-linger {user})"
-                );
-            }
-        }
-    }
-}
-fn escape_systemd(s: &str) -> String {
-    // systemd unit quoting, not shell quoting. Always wrap one process argument.
-    format!(
-        "\"{}\"",
-        s.replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('%', "%%")
-            .replace('\n', "")
-    )
-}
-fn executable(for_user: Option<&str>) -> Result<PathBuf> {
-    let name = if cfg!(windows) {
-        "mvnxcron.exe"
+    crate::daemon::listen_addr(&run.bind, run.port, run.remote_check_secs, run.max_parallel)?;
+    #[cfg(target_os = "linux")]
+    let exe = if uses_openrc() {
+        std::env::current_exe()?
     } else {
-        "mvnxcron"
+        systemd::executable(user.as_deref())?
     };
-    let mut candidates = Vec::<PathBuf>::new();
-    // For sudo-driven system services, prefer the actual service account's mise shim,
-    // not root's PATH or root's mise installation.
-    if let Some(user) = for_user {
-        if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
-            if let Some(home) = passwd.lines().find_map(|line| {
-                let fields: Vec<_> = line.split(':').collect();
-                (fields.len() >= 6 && fields[0] == user).then(|| fields[5].to_owned())
-            }) {
-                candidates.push(
-                    PathBuf::from(home)
-                        .join(".local/share/mise/shims")
-                        .join(name),
-                );
-            }
-        }
+    #[cfg(not(target_os = "linux"))]
+    let exe = std::env::current_exe()?;
+    let exe = absolute(&exe)?;
+    let mut args = vec!["--data-dir".to_owned(), root.to_string_lossy().into_owned()];
+    if let Some(db) = &paths.local_db_override {
+        args.push("--local-db".into());
+        args.push(absolute(db)?.to_string_lossy().into_owned());
     }
-    if let Ok(base) = std::env::var("MISE_DATA_DIR") {
-        candidates.push(PathBuf::from(base).join("shims").join(name));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(
-            PathBuf::from(home)
-                .join(".local/share/mise/shims")
-                .join(name),
-        );
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&paths) {
-            if p.to_string_lossy().contains("mise") && p.to_string_lossy().contains("shims") {
-                candidates.push(p.join(name));
-            }
-        }
-    }
-    if let Some(candidate) = candidates.into_iter().find(|p| p.is_file()) {
-        return Ok(candidate);
-    }
-    // PATH binary is preferred over current_exe if not managed through mise.
-    if let Some(paths) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&paths) {
-            let candidate = p.join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Ok(std::env::current_exe()?)
+    let mut log = log.clone();
+    log.log_file = match &log.log_file {
+        Some(path) => Some(absolute(path)?),
+        None if !uses_journal() => Some(root.join("daemon.log")),
+        None => None,
+    };
+    args.extend(log.as_args());
+    args.extend(run.as_args());
+    Ok(Startup {
+        exe,
+        args,
+        user,
+        root,
+    })
 }
 
 pub fn act(
@@ -582,9 +521,6 @@ pub fn act(
     log: &LogArgs,
     quiet: bool,
 ) -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        bail!("systemd service management is only available on Linux. Run 'mvnxcron run' in a native process manager on this OS.");
-    }
     match action {
         ServiceAction::Install {
             system,
@@ -596,134 +532,165 @@ pub fn act(
                     "--system requires an explicit --data-dir owned and writable by --service-user"
                 );
             }
-            if system && service_user.as_deref().unwrap_or("").is_empty() {
+            if system && service_user.is_none() {
                 bail!("--system requires --service-user NONROOT_USER");
             }
-            if let Some(ref user) = service_user {
-                if !user
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                {
-                    bail!("Invalid service user");
-                }
-                if user == "root" {
-                    bail!("Refusing to execute arbitrary cron jobs as root");
-                }
+            let startup = prepare(paths, log, &run, service_user)?;
+            if let Some(cfg) = run.remote.resolve()? {
+                paths.save_secret(&cfg)?;
+            } else if !system && !paths.root.try_exists()? {
+                paths.ensure()?;
             }
-            if run.port < 10000 {
-                bail!("CMS port must have five digits");
-            }
-            if run.remote.is_specified() {
-                if system {
-                    bail!("Do not pass --remote-* with --system (it would write root-owned secrets). Configure remote first as --service-user using 'mvnxcron remote set'.");
-                }
-                if let Some(cfg) = run.remote.resolve()? {
-                    paths.save_secret(&cfg)?;
-                }
-            }
-            let exe = executable(if system {
-                service_user.as_deref()
+            #[cfg(target_os = "linux")]
+            if uses_openrc() {
+                openrc::install(&startup)?;
             } else {
-                None
-            })?;
-            let mut args = vec![
-                "--data-dir".to_owned(),
-                paths.root.to_string_lossy().to_string(),
-            ];
-            if let Some(ref local_db) = paths.local_db_override {
-                args.push("--local-db".to_owned());
-                args.push(local_db.to_string_lossy().to_string());
+                systemd::install(&startup, quiet)?;
             }
-            args.extend(log.as_args());
-            args.extend(run.as_args());
-            let cmd = std::iter::once(escape_systemd(&exe.to_string_lossy()))
-                .chain(args.iter().map(|v| escape_systemd(v)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut unit = String::from("[Unit]\nDescription=mvnxcron local-first job scheduler\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n");
-            if let Some(user) = service_user {
-                unit.push_str(&format!("User={user}\n"));
-            }
-            unit.push_str("Restart=on-failure\nRestartSec=5\nNoNewPrivileges=true\nUMask=0077\n");
-            unit.push_str(&format!(
-                "ExecStart={cmd}\n\n[Install]\nWantedBy={}\n",
-                if system {
-                    "multi-user.target"
-                } else {
-                    "default.target"
-                }
-            ));
-            let dir = unit_dir(system)?;
-            fs::create_dir_all(&dir)?;
-            let path = dir.join("mvnxcron.service");
-            crate::store::write_private(&path, unit.as_bytes())?;
-            systemctl(system, &["daemon-reload"])?;
-            systemctl(system, &["enable", "--now", "mvnxcron.service"])?;
+            #[cfg(any(target_os = "macos", windows))]
+            platform::install(&startup)?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            bail!("Native services are unsupported on this OS");
             if !quiet {
                 println!(
-                    "Installed {} service at {}",
+                    "Installed {} service. Executable: {}. Data: {}",
                     if system { "system" } else { "user" },
-                    path.display()
+                    startup.exe.display(),
+                    startup.root.display()
                 );
-                println!("Executable selected: {}", exe.display());
             }
-            if !system {
-                ensure_user_linger(quiet);
-            }
+            Ok(())
         }
-        ServiceAction::Start { system } => systemctl(system, &["start", "mvnxcron.service"])?,
-        ServiceAction::Stop { system } => systemctl(system, &["stop", "mvnxcron.service"])?,
-        ServiceAction::Restart { system } => systemctl(system, &["restart", "mvnxcron.service"])?,
-        ServiceAction::Status { system } => {
-            systemctl(system, &["status", "--no-pager", "mvnxcron.service"])?
-        }
+        ServiceAction::Start { system } => manage(system, Operation::Start),
+        ServiceAction::Stop { system } => manage(system, Operation::Stop),
+        ServiceAction::Restart { system } => manage(system, Operation::Restart),
+        ServiceAction::Status { system } => manage(system, Operation::Status),
         ServiceAction::Logs {
             system,
             follow,
             lines,
         } => {
-            let mut cmd = Command::new("journalctl");
-            if !system {
-                cmd.arg("--user");
+            #[cfg(target_os = "linux")]
+            if uses_journal() && log.log_file.is_none() {
+                return systemd::journal(system, follow, lines);
             }
-            cmd.args([
-                "-u",
-                "mvnxcron.service",
-                "-n",
-                &lines.to_string(),
-                "--no-pager",
-            ]);
-            if follow {
-                cmd.arg("-f");
+            if system && !explicit_dir && log.log_file.is_none() {
+                bail!("Specify the system service's --data-dir or --log-file");
             }
-            let status = cmd.status().context("Could not execute journalctl")?;
-            if !status.success() {
-                bail!("journalctl failed ({status})");
-            }
+            let default = paths.root.join("daemon.log");
+            file_logs(log.log_file.as_deref().unwrap_or(&default), lines, follow)
         }
-        ServiceAction::Remove { system } => remove_unit(system, quiet)?,
+        ServiceAction::Remove { system } => remove_unit(system, quiet),
     }
-    Ok(())
+}
+
+fn manage(system: bool, op: Operation) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if uses_openrc() {
+        openrc::manage(system, op)
+    } else {
+        systemd::manage(system, op)
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        platform::manage(system, op)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        bail!("Native services are unsupported on this OS")
+    }
 }
 
 pub fn remove_unit(system: bool, quiet: bool) -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        return Ok(());
+    manage(system, Operation::Remove)?;
+    if !quiet {
+        println!("Removed {} service", if system { "system" } else { "user" });
     }
-    let file = unit_dir(system)?.join("mvnxcron.service");
-    let _ = systemctl(system, &["disable", "--now", "mvnxcron.service"]);
-    if file.is_file() {
-        fs::remove_file(&file)?;
-        systemctl(system, &["daemon-reload"])?;
-        if !quiet {
-            println!("Removed unit {}", file.display());
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn unix_account_cleanup(root: &Path, action: &str) -> Result<()> {
+    if Path::new("/etc/mvnxcron-system-account").try_exists()? {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                include_str!("../scripts/xcron-system-account.sh"),
+                "mvnxcron",
+                action,
+            ])
+            .arg(root)
+            .status()?;
+        if !status.success() {
+            bail!("Service account cleanup failed ({status})");
         }
     }
     Ok(())
 }
 
-pub fn confirm_safe_root(root: &Path) -> Result<()> {
-    let absolute = root.canonicalize().unwrap_or(root.to_path_buf());
+/// Called only after the system registration and its state have been removed.
+pub fn purge_account(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    unix_account_cleanup(root, "purge")?;
+    #[cfg(windows)]
+    windows::purge_account(root)?;
+    Ok(())
+}
+
+fn seek_tail(
+    file: &mut (impl std::io::Read + std::io::Seek),
+    mut lines: usize,
+) -> std::io::Result<()> {
+    use std::io::SeekFrom;
+    let end = file.seek(SeekFrom::End(0))?;
+    if lines == 0 {
+        return Ok(());
+    }
+    let mut buf = [0u8; 8192];
+    let mut pos = end;
+    while pos > 0 {
+        let size = pos.min(buf.len() as u64) as usize;
+        pos -= size as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..size])?;
+        for i in (0..size).rev() {
+            if buf[i] == b'\n' && pos + i as u64 + 1 != end {
+                lines -= 1;
+                if lines == 0 {
+                    file.seek(SeekFrom::Start(pos + i as u64 + 1))?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    file.rewind()
+}
+
+fn file_logs(path: &Path, lines: usize, follow: bool) -> Result<()> {
+    use std::io::{Seek, Write};
+    let mut file =
+        fs::File::open(path).with_context(|| format!("Opening daemon log {}", path.display()))?;
+    seek_tail(&mut file, lines)?;
+    let mut output = std::io::stdout().lock();
+    loop {
+        std::io::copy(&mut file, &mut output)?;
+        output.flush()?;
+        if !follow {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if file.metadata()?.len() < file.stream_position()? {
+            file.rewind()?;
+        }
+    }
+}
+
+pub fn confirm_safe_root(root: &Path) -> Result<PathBuf> {
+    let absolute = match root.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::path::absolute(root)?,
+        Err(e) => return Err(e.into()),
+    };
     if absolute == Path::new("/")
         || absolute == Path::new("/home")
         || absolute == Path::new("/var")
@@ -742,20 +709,80 @@ pub fn confirm_safe_root(root: &Path) -> Result<()> {
     {
         bail!("Refusing purge unless the data directory ends in 'mvnxcron'");
     }
-    Ok(())
+    Ok(absolute)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_linger_enabled;
+    use std::io::{Cursor, Read};
 
     #[test]
-    fn parse_linger_enabled_recognizes_loginctl_output() {
-        assert_eq!(parse_linger_enabled("Linger=yes\n"), Some(true));
-        assert_eq!(parse_linger_enabled("Linger=no\n"), Some(false));
-        assert_eq!(parse_linger_enabled("yes"), Some(true));
-        assert_eq!(parse_linger_enabled("NO"), Some(false));
-        assert_eq!(parse_linger_enabled(""), None);
-        assert_eq!(parse_linger_enabled("State=active\n"), None);
+    fn startup_uses_absolute_paths_and_excludes_remote_secrets() {
+        use super::*;
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "mvnxcron",
+            "--data-dir",
+            "private state",
+            "--local-db",
+            "local cache.db",
+            "--log-file",
+            "service log",
+            "service",
+            "install",
+            "--port",
+            "54321",
+            "--remote-provider",
+            "sqlite",
+            "--remote-url",
+            "sqlite://secret.db",
+            "--remote-token",
+            "secret-token",
+            "--no-remote-sync",
+        ])
+        .unwrap();
+        let crate::Commands::Service {
+            action: ServiceAction::Install { run, .. },
+        } = cli.command
+        else {
+            panic!("expected service install");
+        };
+        let paths = Paths::new(cli.data_dir)
+            .unwrap()
+            .with_local_db(cli.local_db);
+        let spec = prepare(&paths, &cli.log, &run, None).unwrap();
+        assert!(spec.exe.is_absolute());
+        assert!(!spec.args.iter().any(|s| s.contains("secret")));
+        let parsed =
+            crate::Cli::try_parse_from(std::iter::once("mvnxcron".to_owned()).chain(spec.args))
+                .unwrap();
+        assert!(parsed.data_dir.unwrap().is_absolute());
+        assert!(parsed.local_db.unwrap().is_absolute());
+        assert!(parsed.log.log_file.unwrap().is_absolute());
+        let crate::Commands::Run(run) = parsed.command else {
+            panic!("expected daemon")
+        };
+        assert_eq!(run.port, 54321);
+        assert!(run.no_remote_sync);
+    }
+
+    #[test]
+    fn tail_handles_crlf_partial_lines_and_block_boundaries() {
+        for (input, n, expected) in [
+            ("one\r\ntwo\r\nthree\r\n", 2, "two\r\nthree\r\n"),
+            ("one\ntwo", 1, "two"),
+            ("one\n", 0, ""),
+            ("one\n", 10, "one\n"),
+            ("", 1, ""),
+        ] {
+            let mut file = Cursor::new(input);
+            super::seek_tail(&mut file, n).unwrap();
+            let mut result = String::new();
+            file.read_to_string(&mut result).unwrap();
+            assert_eq!(result, expected);
+        }
+        let mut file = Cursor::new(format!("skip\n{}\n", "x".repeat(8192)));
+        super::seek_tail(&mut file, 1).unwrap();
+        assert_eq!(file.position(), 5);
     }
 }

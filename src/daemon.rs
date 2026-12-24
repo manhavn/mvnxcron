@@ -154,15 +154,12 @@ impl App {
     }
 }
 
-pub async fn run(
-    paths: Paths,
-    bind: String,
+pub fn listen_addr(
+    bind: &str,
     port: u16,
     interval: u64,
-    delay: u64,
     max_parallel: usize,
-    no_remote_sync: bool,
-) -> Result<()> {
+) -> Result<SocketAddr> {
     if port < 10000 {
         bail!("Port must be a five-digit value (10000..65535)");
     }
@@ -172,9 +169,21 @@ pub async fn run(
     if max_parallel == 0 || max_parallel > 64 {
         bail!("max-parallel must be 1..64");
     }
-    let addr: SocketAddr = format!("{bind}:{port}")
+    format!("{bind}:{port}")
         .parse()
-        .context("Invalid bind address")?;
+        .context("Invalid bind address")
+}
+
+pub async fn run(
+    paths: Paths,
+    bind: String,
+    port: u16,
+    interval: u64,
+    delay: u64,
+    max_parallel: usize,
+    no_remote_sync: bool,
+) -> Result<()> {
+    let addr = listen_addr(&bind, port, interval, max_parallel)?;
     if !addr.ip().is_loopback() {
         tracing::warn!("CMS exposed on a non-loopback address. Use an HTTPS reverse proxy and firewall; bearer tokens otherwise traverse unencrypted networks.");
     }

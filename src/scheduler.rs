@@ -283,8 +283,12 @@ async fn execute(job: &Job) -> Result<String> {
         TaskKind::Shell => {
             #[cfg(windows)]
             let mut cmd = {
+                use std::os::windows::process::CommandExt;
                 let mut c = Command::new("cmd.exe");
-                c.arg("/C").arg(&job.task.script);
+                // cmd.exe parses its own command string, not C runtime argv.
+                // /S strips exactly the outer quotes; keep inner quotes literal.
+                c.args(["/D", "/S", "/C"]);
+                c.as_std_mut().raw_arg(format!("\"{}\"", job.task.script));
                 c
             };
             #[cfg(not(windows))]
