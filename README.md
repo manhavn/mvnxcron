@@ -4,7 +4,7 @@
 
 Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default CMS: `http://127.0.0.1:57321`
 
-> **Release status: source distribution, v0.1.5.** Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
+> **Release status: source distribution, v0.1.6.** Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
 
 ## Features
 
@@ -470,11 +470,11 @@ The restore replaces all jobs in the selected destination remote with the backup
 
 [CI and release](.github/workflows/release.yml) runs only when a tag matching `v*` is pushed or updated. Formatting checks, Clippy and tests run first, then all eight targets are built and published. Branch pushes, pull requests and manual dispatches do not run the workflow.
 
-To publish, commit the new version in `Cargo.toml` and `Cargo.lock`, then push a matching tag from that commit. For example, for version `0.1.5`:
+To publish, commit the new version in `Cargo.toml` and `Cargo.lock`, then push a matching tag from that commit. For example, for version `0.1.6`:
 
 ```sh
-git tag v0.1.5
-git push origin v0.1.5
+git tag v0.1.6
+git push origin v0.1.6
 ```
 
 A `v*` tag push must match the package version. After checks and all eight builds pass, the workflow verifies the SHA-256 checksums and creates a GitHub Release with generated notes, archives and checksums. If the tag is moved and pushed again, the workflow reruns and replaces the existing release assets with the new archives and checksums. Only the publishing job requests `contents: write`, using the built-in `GITHUB_TOKEN`.
@@ -509,10 +509,10 @@ The script builds the following eight target triples:
 Successful assets appear in `dist/`, for example:
 
 ```text
-mvnxcron-v0.1.5-x86_64-unknown-linux-gnu.tar.gz
-mvnxcron-v0.1.5-aarch64-unknown-linux-musl.tar.gz
-mvnxcron-v0.1.5-x86_64-pc-windows-msvc.zip
-mvnxcron-v0.1.5-aarch64-apple-darwin.tar.gz
+mvnxcron-v0.1.6-x86_64-unknown-linux-gnu.tar.gz
+mvnxcron-v0.1.6-aarch64-unknown-linux-musl.tar.gz
+mvnxcron-v0.1.6-x86_64-pc-windows-msvc.zip
+mvnxcron-v0.1.6-aarch64-apple-darwin.tar.gz
 ```
 
 Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. Windows packaging requires `zip` or `7z`. The script also generates `.sha256` files when `sha256sum` or `shasum` is available.
