@@ -4,7 +4,7 @@
 
 Repository: `github.com/manhavn/mvnxcron` · Executable: `mvnxcron` · Default CMS: `http://127.0.0.1:57321`
 
-> **Release status: source distribution, v0.1.4.** Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
+> **Release status: source distribution, v0.1.5.** Run `sh scripts/check.sh` and the provider-specific integration tests before deploying. See [Known limitations](#known-limitations) for important operational boundaries.
 
 ## Features
 
@@ -443,9 +443,22 @@ mvnxcron status
 
 The restore replaces all jobs in the selected destination remote with the backup job set. Its remote revision is generated from the destination's current revision; the backup's older revision is **not** replayed. Local execution history and secret files are excluded from backups; use separate secure DB backup tooling if you need history migration.
 
-## 7. Build and package binaries manually for GitHub Releases (no CI)
+## 7. Build and publish GitHub Releases
 
-After `cargo test --all-targets` passes, run the release shell script:
+[CI and release](.github/workflows/release.yml) runs formatting checks, Clippy and tests on pull requests and pushes to `main`. To build all eight targets without publishing, select **Actions → CI and release → Run workflow**. Download the archives and checksums from the workflow run.
+
+To publish, commit the new version in `Cargo.toml` and `Cargo.lock`, then push a matching tag from that commit. For example, for version `0.1.5`:
+
+```sh
+git tag v0.1.5
+git push origin v0.1.5
+```
+
+A `v*` tag push must match the package version. After checks and all eight builds pass, the workflow verifies the SHA-256 checksums and creates a GitHub Release with generated notes, archives and checksums. Only the publishing job requests `contents: write`, using the built-in `GITHUB_TOKEN`.
+
+### Build manually
+
+The release script runs `cargo test --all-targets` before packaging:
 
 ```sh
 sh scripts/build.sh --all
@@ -473,13 +486,13 @@ The script builds the following eight target triples:
 Successful assets appear in `dist/`, for example:
 
 ```text
-mvnxcron-v0.1.4-x86_64-unknown-linux-gnu.tar.gz
-mvnxcron-v0.1.4-aarch64-unknown-linux-musl.tar.gz
-mvnxcron-v0.1.4-x86_64-pc-windows-msvc.zip
-mvnxcron-v0.1.4-aarch64-apple-darwin.tar.gz
+mvnxcron-v0.1.5-x86_64-unknown-linux-gnu.tar.gz
+mvnxcron-v0.1.5-aarch64-unknown-linux-musl.tar.gz
+mvnxcron-v0.1.5-x86_64-pc-windows-msvc.zip
+mvnxcron-v0.1.5-aarch64-apple-darwin.tar.gz
 ```
 
-Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. The script also generates `.sha256` files when a checksum utility is available. Upload **all successfully built archives** to a single GitHub Release with tag `v0.1.4` (and publish the repo under `manhavn/mvnxcron`). No GitHub Actions/CI is needed.
+Each archive contains a flat `mvnxcron` binary (Windows: `mvnxcron.exe`), README and LICENSE. Windows packaging requires `zip` or `7z`. The script also generates `.sha256` files when `sha256sum` or `shasum` is available.
 
 ### Install the published release through mise
 
@@ -493,8 +506,6 @@ mvnxcron --help
 ```
 
 mise's GitHub backend recognizes release assets by OS, CPU architecture and Linux libc. It normally extracts the executable without custom backend configuration. If more than one binary for a given platform has an ambiguous name, set `asset_pattern` for that tool. See the [official mise GitHub backend documentation](https://mise.jdx.dev/dev-tools/backends/github.html).
-
-**Repository naming:** This code is already configured for `https://github.com/manhavn/mvnxcron`. Create that repository before publishing; the ZIP alone cannot create a GitHub Release.
 
 ## 8. Uninstall and hardening
 

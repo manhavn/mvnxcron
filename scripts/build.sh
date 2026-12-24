@@ -118,7 +118,13 @@ for TARGET in $TARGETS; do
   cp README.md LICENSE "$STAGING/"
   FILE="$DIST/$BIN-v$VERSION-$TARGET.$EXT"
   case "$EXT" in
-    zip) (cd "$STAGING" && zip -q -r "$FILE" .) ;;
+    zip)
+      if command -v zip >/dev/null 2>&1; then
+        (cd "$STAGING" && zip -q -r "$FILE" .)
+      else
+        (cd "$STAGING" && 7z a -tzip "$FILE" "$BIN.exe" README.md LICENSE)
+      fi
+      ;;
     tar.gz) tar -czf "$FILE" -C "$STAGING" . ;;
   esac
   rm -rf "$STAGING"
