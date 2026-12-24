@@ -468,7 +468,7 @@ The restore replaces all jobs in the selected destination remote with the backup
 
 ## 7. Build and publish GitHub Releases
 
-[CI and release](.github/workflows/release.yml) runs formatting checks, Clippy and tests on pull requests and pushes to `main`. To build all eight targets without publishing, select **Actions → CI and release → Run workflow**. Download the archives and checksums from the workflow run.
+[CI and release](.github/workflows/release.yml) runs only when a tag matching `v*` is pushed or updated. Formatting checks, Clippy and tests run first, then all eight targets are built and published. Branch pushes, pull requests and manual dispatches do not run the workflow.
 
 To publish, commit the new version in `Cargo.toml` and `Cargo.lock`, then push a matching tag from that commit. For example, for version `0.1.5`:
 
@@ -477,7 +477,7 @@ git tag v0.1.5
 git push origin v0.1.5
 ```
 
-A `v*` tag push must match the package version. After checks and all eight builds pass, the workflow verifies the SHA-256 checksums and creates a GitHub Release with generated notes, archives and checksums. Only the publishing job requests `contents: write`, using the built-in `GITHUB_TOKEN`.
+A `v*` tag push must match the package version. After checks and all eight builds pass, the workflow verifies the SHA-256 checksums and creates a GitHub Release with generated notes, archives and checksums. If the tag is moved and pushed again, the workflow reruns and replaces the existing release assets with the new archives and checksums. Only the publishing job requests `contents: write`, using the built-in `GITHUB_TOKEN`.
 
 ### Build manually
 
